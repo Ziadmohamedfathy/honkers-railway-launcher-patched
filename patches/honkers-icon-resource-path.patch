@@ -1,0 +1,16 @@
+diff --git a/src/main.rs b/src/main.rs
+index 362c09d..51c2dc9 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -324,8 +324,9 @@ fn main() -> anyhow::Result<()> {
+         .expect("Failed to register resources");
+ 
+     // Set icons search path
+-    gtk::IconTheme::for_display(&gtk::gdk::Display::default().unwrap())
+-        .add_resource_path(&format!("{APP_RESOURCE_PATH}/icons"));
++    let icon_theme = gtk::IconTheme::for_display(&gtk::gdk::Display::default().unwrap());
++    icon_theme.add_resource_path(&format!("{APP_RESOURCE_PATH}/icons"));
++    icon_theme.add_resource_path(&format!("{APP_RESOURCE_PATH}/icons/hicolor"));
+ 
+     // Set global css
+     relm4::set_global_css(&GLOBAL_CSS);

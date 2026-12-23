@@ -1,0 +1,346 @@
+diff --git a/src/ui/main/repair_game.rs b/src/ui/main/repair_game.rs
+index 762b3e3..c4c27bf 100644
+--- a/src/ui/main/repair_game.rs
++++ b/src/ui/main/repair_game.rs
+@@ -1,4 +1,4 @@
+-use std::sync::atomic::AtomicU64;
++use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use relm4::prelude::*;
+ use relm4::Sender;
+@@ -12,136 +12,232 @@ use crate::*;
+ use crate::ui::components::*;
+ use super::{App, AppMsg};
+ 
+-#[allow(unused_must_use)]
+-pub fn repair_game(sender: ComponentSender<App>, progress_bar_input: Sender<ProgressBarMsg>) {
+-    let config = Config::get().expect("failed to read launcher config");
+-
+-    progress_bar_input.send(ProgressBarMsg::UpdateCaption(Some(tr!("verifying-files"))));
+-    sender.input(AppMsg::SetDownloading(true));
++/// Reports progress only when the integer percentage advances, so thousands
++/// of verified or downloaded files don't flood the UI event loop.
++fn should_report_progress(last_percent: &AtomicU64, current: u64, total: u64) -> bool {
++    if total == 0 {
++        return true;
++    }
+ 
+-    std::thread::spawn(move || {
+-        let client = Client::new();
++    let percent = current.saturating_mul(100) / total;
+ 
+-        let game_branches_info =
+-            sophon::api::get_game_branches_info(&client, &config.launcher.edition.into())
+-                .expect("failed to get game branches info");
++    // Store percent + 1 so that 0 means "nothing reported yet".
++    last_percent.fetch_max(percent + 1, Ordering::Relaxed) < percent + 1
++}
+ 
+-        let game_branch_info = game_branches_info
+-            .get_game_branch_by_id_or_biz_latest(config.launcher.edition.api_game_id())
+-            .expect("failed to get latest game version info");
++struct DownloadingGuard(ComponentSender<App>);
+ 
+-        let downloads = sophon::api::get_game_download_sophon_info(
+-            &client,
+-            game_branch_info
+-                .main
+-                .as_ref()
+-                .expect("`None` case would've been caught earlier"),
+-            &config.launcher.edition.into()
+-        )
+-        .expect("failed to get game info");
++impl Drop for DownloadingGuard {
++    fn drop(&mut self) {
++        self.0.input(AppMsg::SetDownloading(false));
++    }
++}
+ 
+-        let game_download_info = downloads
+-            .manifests
+-            .iter()
+-            .find(|download_info| download_info.matching_field == "game")
+-            .cloned()
+-            .expect("failed to get game download info");
++#[allow(unused_must_use)]
++pub fn repair_game(sender: ComponentSender<App>, progress_bar_input: Sender<ProgressBarMsg>) {
++    let config = match Config::get() {
++        Ok(config) => config,
+ 
+-        let mut manifests = vec![game_download_info];
++        Err(err) => {
++            tracing::error!("Failed to read launcher config: {err}");
+ 
+-        let game_path = config.game.path.for_edition(config.launcher.edition);
++            sender.input(AppMsg::Toast {
++                title: tr!("game-file-repairing-error"),
++                description: Some(err.to_string())
++            });
+ 
+-        let game = Game::new(game_path, config.launcher.edition);
++            return;
++        }
++    };
+ 
+-        if let Ok(voiceovers) = game.get_voice_packages() {
+-            for package in voiceovers {
+-                let locale = package.locale();
+-                let locale = locale.to_code();
++    progress_bar_input.send(ProgressBarMsg::UpdateCaption(Some(tr!("verifying-files"))));
++    sender.input(AppMsg::SetDownloading(true));
+ 
+-                let download_info = downloads
+-                    .manifests
+-                    .iter()
+-                    .find(|download_info| download_info.matching_field == locale)
+-                    .cloned();
++    std::thread::spawn(move || {
++        // Always leave the downloading screen, even if a setup step fails
++        // or the installer panics.
++        let _downloading_guard = DownloadingGuard(sender.clone());
++        let repair_sender = sender.clone();
++        let error_reported = std::sync::atomic::AtomicBool::new(false);
++        let error_reported = &error_reported;
+ 
+-                if let Some(download_info) = download_info {
+-                    manifests.push(download_info);
+-                }
+-            }
+-        }
++        let result = (move || -> anyhow::Result<()> {
++            let client = Client::new();
+ 
+-        let repairer_temp = config.launcher.temp.unwrap_or_else(std::env::temp_dir);
++            let game_branches_info =
++                sophon::api::get_game_branches_info(&client, &config.launcher.edition.into())?;
+ 
+-        for manifest in manifests {
+-            let mut repairer = SophonInstaller::new(client.clone(), &manifest, &repairer_temp)
+-                .expect("failed to initialize sophon repairer");
+-            repairer.mode_repair = true;
++            let game_branch_info = game_branches_info
++                .get_game_branch_by_id_or_biz_latest(config.launcher.edition.api_game_id())
++                .ok_or_else(|| anyhow::anyhow!("failed to get latest game version info"))?;
+ 
+-            let total_files_to_repair = AtomicU64::new(0);
+-            let total_to_repair = &total_files_to_repair;
++            let package_info = game_branch_info
++                .main
++                .as_ref()
++                .ok_or_else(|| anyhow::anyhow!("latest game version has no main package info"))?;
+ 
+-            let updater = Box::new(|msg: SophonRepairerUpdate| match msg {
+-                SophonRepairerUpdate::CheckingFilesProgress {
+-                    total,
+-                    passed
+-                } => {
+-                    tracing::trace!(passed, total, "Verification progress");
++            let downloads = sophon::api::get_game_download_sophon_info(
++                &client,
++                package_info,
++                &config.launcher.edition.into()
++            )?;
+ 
+-                    progress_bar_input.send(ProgressBarMsg::UpdateProgressCounter(passed, total));
+-                }
++            let game_download_info = downloads
++                .manifests
++                .iter()
++                .find(|download_info| download_info.matching_field == "game")
++                .cloned()
++                .ok_or_else(|| anyhow::anyhow!("failed to get game download info"))?;
+ 
+-                SophonRepairerUpdate::DownloadingProgressFiles {
+-                    downloaded_files, ..
+-                } => {
+-                    tracing::trace!(
+-                        downloaded_files,
+-                        total_to_repair = total_to_repair.load(Ordering::Acquire),
+-                        "Repairing progress"
+-                    );
+-
+-                    progress_bar_input.send(ProgressBarMsg::UpdateProgressCounter(
+-                        downloaded_files,
+-                        total_to_repair.load(Ordering::Acquire)
+-                    ));
+-                }
++            let mut manifests = vec![game_download_info];
+ 
+-                SophonRepairerUpdate::CheckingFiles {
+-                    ..
+-                } => {
+-                    tracing::trace!("Verification started");
+-                }
++            let game_path = config.game.path.for_edition(config.launcher.edition);
+ 
+-                SophonRepairerUpdate::DownloadingStarted {
+-                    total_files, ..
+-                } => {
+-                    tracing::trace!("Repairing started");
++            let game = Game::new(game_path, config.launcher.edition);
+ 
+-                    total_to_repair.store(total_files, Ordering::Release);
++            if let Ok(voiceovers) = game.get_voice_packages() {
++                for package in voiceovers {
++                    let locale = package.locale();
++                    let locale = locale.to_code();
+ 
+-                    progress_bar_input
+-                        .send(ProgressBarMsg::UpdateCaption(Some(tr!("repairing-files"))));
+-                }
++                    let download_info = downloads
++                        .manifests
++                        .iter()
++                        .find(|download_info| download_info.matching_field == locale)
++                        .cloned();
+ 
+-                SophonRepairerUpdate::DownloadingFinished => {
+-                    tracing::trace!("Repair finished");
++                    if let Some(download_info) = download_info {
++                        manifests.push(download_info);
++                    }
+                 }
++            }
+ 
+-                SophonRepairerUpdate::DownloadingError(err) => {
+-                    tracing::error!(?err, "Error during repairing")
+-                }
++            let repairer_temp = config.launcher.temp.clone().unwrap_or_else(std::env::temp_dir);
++
++            // Files deleted via the in-game "remove previous mission resources"
++            // feature are listed in DownloadBlacklist.json; the official launcher
++            // skips them, so the repairer must not re-download them either.
++            let excluded_assets: std::collections::HashSet<String> = std::fs::read_to_string(
++                game_path.join("StarRail_Data/Persistent/DownloadBlacklist.json"),
++            )
++            .map(|contents| {
++                contents
++                    .lines()
++                    .filter_map(|line| {
++                        serde_json::from_str::<serde_json::Value>(line)
++                            .ok()
++                            .and_then(|value| {
++                                value
++                                    .get("fileName")
++                                    .and_then(|v| v.as_str())
++                                    .map(str::to_owned)
++                            })
++                    })
++                    .collect()
++            })
++            .unwrap_or_default();
++
++            for manifest in manifests {
++                let mut repairer = SophonInstaller::new(client.clone(), &manifest, &repairer_temp)?;
++                repairer.mode_repair = true;
++                repairer.excluded_assets = excluded_assets.clone();
++
++                let total_files_to_repair = AtomicU64::new(0);
++                let total_to_repair = &total_files_to_repair;
++                let last_verification_percent = AtomicU64::new(0);
++                let last_download_percent = AtomicU64::new(0);
++                let last_verification_percent = &last_verification_percent;
++                let last_download_percent = &last_download_percent;
++
++                let updater = Box::new(|msg: SophonRepairerUpdate| match msg {
++                    SophonRepairerUpdate::CheckingFilesProgress {
++                        total,
++                        passed
++                    } => {
++                        if should_report_progress(last_verification_percent, passed, total) {
++                            tracing::trace!(passed, total, "Verification progress");
++
++                            progress_bar_input.send(ProgressBarMsg::UpdateProgressCounter(passed, total));
++                        }
++                    }
++
++                    SophonRepairerUpdate::DownloadingProgressFiles {
++                        downloaded_files, ..
++                    } => {
++                        let total = total_to_repair.load(Ordering::Acquire);
++
++                        if should_report_progress(last_download_percent, downloaded_files, total) {
++                            tracing::trace!(
++                                downloaded_files,
++                                total_to_repair = total,
++                                "Repairing progress"
++                            );
++
++                            progress_bar_input.send(ProgressBarMsg::UpdateProgressCounter(
++                                downloaded_files,
++                                total
++                            ));
++                        }
++                    }
++
++                    SophonRepairerUpdate::CheckingFiles {
++                        ..
++                    } => {
++                        tracing::trace!("Verification started");
++                    }
++
++                    SophonRepairerUpdate::DownloadingStarted {
++                        total_files, ..
++                    } => {
++                        tracing::trace!("Repairing started");
++
++                        total_to_repair.store(total_files, Ordering::Release);
++
++                        progress_bar_input
++                            .send(ProgressBarMsg::UpdateCaption(Some(tr!("repairing-files"))));
++                    }
++
++                    SophonRepairerUpdate::DownloadingFinished => {
++                        tracing::trace!("Repair finished");
++                    }
++
++                    SophonRepairerUpdate::DownloadingError(err) => {
++                        tracing::error!(?err, "Error during repairing");
++
++                        // The installer keeps going after individual chunk
++                        // failures, so report the first one to the user.
++                        if !error_reported.swap(true, Ordering::AcqRel) {
++                            repair_sender.input(AppMsg::Toast {
++                                title: tr!("game-file-repairing-error"),
++                                description: Some(err.to_string())
++                            });
++                        }
++                    }
++
++                    _ => {}
++                });
++
++                let install_result = repairer.install(
++                    game_path,
++                    config.launcher.repairer.threads as usize,
++                    updater
++                );
++
++                let _ = std::fs::remove_dir_all(repairer.downloading_temp());
++
++                install_result?;
++            }
+ 
+-                _ => {}
+-            });
++            Ok(())
++        })();
+ 
+-            repairer.install(
+-                game_path,
+-                config.launcher.repairer.threads as usize,
+-                updater
+-            );
++        if let Err(err) = result {
++            tracing::error!("Failed to repair game: {err}");
+ 
+-            let _ = std::fs::remove_dir_all(repairer.downloading_temp());
++            sender.input(AppMsg::Toast {
++                title: tr!("game-file-repairing-error"),
++                description: Some(err.to_string())
++            });
+         }
+-
+-        sender.input(AppMsg::SetDownloading(false));
+     });
+ }

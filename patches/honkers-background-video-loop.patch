@@ -1,0 +1,941 @@
+diff --git a/src/background.rs b/src/background.rs
+index f13aca0..dd450c7 100644
+--- a/src/background.rs
++++ b/src/background.rs
+@@ -1,12 +1,264 @@
+-use std::path::Path;
++use std::io::Read;
++use std::path::{Path, PathBuf};
+ use std::process::Command;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+ use anime_launcher_sdk::anime_game_core::installer::downloader::Downloader;
+ use anime_launcher_sdk::is_available;
+ use anime_launcher_sdk::anime_game_core::minreq;
+-use anyhow::{Context, anyhow};
++use anyhow::{Context, anyhow, bail};
+ use md5::{Digest, Md5};
+ 
++static H264_CACHE_LOCK: Mutex<()> = Mutex::new(());
++static H264_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
++
++/// Path of the background video that should be played. The cached H.264 copy
++/// is preferred when it is present and up to date; otherwise the original
++/// WebM file is used as a fallback.
++pub fn video_playback_path() -> Option<PathBuf> {
++    let original = &*crate::BACKGROUND_VIDEO_FILE;
++
++    if !original.exists() {
++        return None;
++    }
++
++    let cached = &*crate::PROCESSED_BACKGROUND_VIDEO_FILE;
++
++    if is_cached_video_fresh(cached, original) {
++        Some(cached.clone())
++    }
++    else {
++        Some(original.clone())
++    }
++}
++
++/// Returns whether the cached H.264 copy exists, is non-empty, and is at least
++/// as new as the original background video.
++pub fn video_cache_is_ready() -> bool {
++    let original = &*crate::BACKGROUND_VIDEO_FILE;
++
++    if !original.exists() {
++        return true;
++    }
++
++    is_cached_video_fresh(&*crate::PROCESSED_BACKGROUND_VIDEO_FILE, original)
++}
++
++fn is_cached_video_fresh(cached: &Path, original: &Path) -> bool {
++    let (Ok(cached_meta), Ok(original_meta)) =
++        (std::fs::metadata(cached), std::fs::metadata(original))
++    else {
++        return false;
++    };
++
++    if cached_meta.len() == 0 {
++        return false;
++    }
++
++    match (cached_meta.modified(), original_meta.modified()) {
++        (Ok(cached_time), Ok(original_time)) => cached_time >= original_time,
++        _ => false
++    }
++}
++
++/// Cache a 1920x1080, 30 fps, CRF 16, yuv420p H.264 copy of the downloaded
++/// background video without audio. The original WebM is kept and remains the
++/// fallback if encoding is unavailable or fails.
++pub fn ensure_cached_h264_video() -> anyhow::Result<()> {
++    let _guard = H264_CACHE_LOCK
++        .lock()
++        .map_err(|_| anyhow!("H.264 background video cache lock poisoned"))?;
++
++    let original = &*crate::BACKGROUND_VIDEO_FILE;
++
++    if !original.exists() {
++        return Ok(());
++    }
++
++    let cached = &*crate::PROCESSED_BACKGROUND_VIDEO_FILE;
++
++    if is_cached_video_fresh(cached, original) {
++        return Ok(());
++    }
++
++    tracing::info!("Caching H.264 background video (1920x1080, 30 fps, CRF 16)");
++
++    let temp_id = H264_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
++    let temp_path = original.with_file_name(format!(
++        ".background-video-h264-{}-{}.mp4.part",
++        std::process::id(),
++        temp_id
++    ));
++
++    let _ = std::fs::remove_file(&temp_path);
++
++    let result = transcode_video_to_h264(original, &temp_path).and_then(|_| {
++        let metadata = std::fs::metadata(&temp_path)
++            .context("Checking transcoded background video")?;
++
++        if metadata.len() == 0 {
++            bail!("Transcoded background video is empty");
++        }
++
++        std::fs::rename(&temp_path, cached)
++            .context("Installing cached H.264 background video")?;
++
++        Ok(())
++    });
++
++    if result.is_err() {
++        let _ = std::fs::remove_file(&temp_path);
++    }
++
++    result?;
++
++    tracing::info!("Cached H.264 background video at {cached:?}");
++
++    Ok(())
++}
++
++fn transcode_video_to_h264(input: &Path, output: &Path) -> anyhow::Result<()> {
++    let mut errors = Vec::new();
++
++    if is_available("gst-launch-1.0") {
++        match transcode_with_gstreamer(input, output, true) {
++            Ok(()) => return Ok(()),
++            Err(err) => {
++                tracing::warn!("GStreamer H.264 transcode failed: {err}");
++                errors.push(format!("GStreamer: {err}"));
++                let _ = std::fs::remove_file(output);
++
++                // `videorate` is a separate plugin that may not be available
++                // (the AppImage doesn't bundle it). Retry with the 1080p
++                // scaling pipeline at the source frame rate.
++                match transcode_with_gstreamer(input, output, false) {
++                    Ok(()) => return Ok(()),
++                    Err(err) => {
++                        tracing::warn!("GStreamer fallback H.264 transcode failed: {err}");
++                        errors.push(format!("GStreamer fallback: {err}"));
++                        let _ = std::fs::remove_file(output);
++                    }
++                }
++            }
++        }
++    }
++
++    if is_available("ffmpeg") {
++        match transcode_with_ffmpeg(input, output) {
++            Ok(()) => return Ok(()),
++            Err(err) => {
++                tracing::warn!("FFmpeg H.264 transcode failed: {err}");
++                errors.push(format!("FFmpeg: {err}"));
++                let _ = std::fs::remove_file(output);
++            }
++        }
++    }
++
++    if errors.is_empty() {
++        bail!("neither gst-launch-1.0 nor ffmpeg is available");
++    }
++
++    bail!("{}", errors.join("; "));
++}
++
++fn transcode_with_gstreamer(
++    input: &Path,
++    output: &Path,
++    cap_framerate: bool
++) -> anyhow::Result<()> {
++    let location = |path: &Path| format!("location={}", path.to_string_lossy());
++
++    let mut command = Command::new("gst-launch-1.0");
++
++    command
++        .arg("-q")
++        .arg("filesrc")
++        .arg(location(input))
++        .args([
++            "!", "matroskademux", "!", "vp9dec", "!", "videoconvert",
++            "!", "videoscale"
++        ]);
++
++    if cap_framerate {
++        command.args(["!", "videorate"]);
++    }
++
++    command.arg("!").arg(if cap_framerate {
++        "video/x-raw,format=I420,width=1920,height=1080,framerate=30/1"
++    } else {
++        "video/x-raw,format=I420,width=1920,height=1080"
++    });
++
++    command
++        .args([
++            "!", "x264enc",
++            "speed-preset=veryfast",
++            "pass=qual",
++            "quantizer=16",
++            "vbv-buf-capacity=0",
++            "!", "h264parse",
++            "!", "mp4mux",
++            "faststart=true",
++            "!", "filesink"
++        ])
++        .arg(location(output));
++
++    run_transcoder(&mut command, "gst-launch-1.0")
++}
++
++fn transcode_with_ffmpeg(input: &Path, output: &Path) -> anyhow::Result<()> {
++    let mut command = Command::new("ffmpeg");
++
++    command
++        .args([
++            "-hide_banner",
++            "-loglevel", "error",
++            "-nostdin",
++            "-y",
++            "-i"
++        ])
++        .arg(input)
++        .args([
++            "-map", "0:v:0",
++            "-an",
++            "-sn",
++            "-dn",
++            "-vf", "fps=30,scale=1920:1080",
++            "-c:v", "libx264",
++            "-preset", "veryfast",
++            "-crf", "16",
++            "-profile:v", "high",
++            "-pix_fmt", "yuv420p",
++            "-movflags", "+faststart",
++            "-f", "mp4"
++        ])
++        .arg(output);
++
++    run_transcoder(&mut command, "ffmpeg")
++}
++
++fn run_transcoder(command: &mut Command, name: &str) -> anyhow::Result<()> {
++    let output = command
++        .output()
++        .with_context(|| format!("Running {name}"))?;
++
++    if output.status.success() {
++        return Ok(());
++    }
++
++    let stderr = String::from_utf8_lossy(&output.stderr);
++    let stderr = stderr.trim();
++    let details = if stderr.is_empty() {
++        String::new()
++    }
++    else {
++        format!(": {}", stderr.chars().take(500).collect::<String>())
++    };
++
++    bail!("{name} exited with {}{details}", output.status)
++}
++
+ pub fn download_background(with_video: bool, _index: u8) -> anyhow::Result<()> {
+     tracing::debug!("Downloading background picture");
+ 
+@@ -40,10 +292,11 @@ pub fn download_background(with_video: bool, _index: u8) -> anyhow::Result<()> {
+         }
+ 
+         if matches!(info, BackgroundSpec::Normal { .. }) {
+-            // Remove the overlay and video file if it's normal variant
++            // Remove the overlay and video files if it's normal variant
+             // Ignore error, if file is already missing for example
+             let _ = std::fs::remove_file(&*crate::PROCESSED_BACKGROUND_OVERLAY_FILE);
+             let _ = std::fs::remove_file(&*crate::BACKGROUND_VIDEO_FILE);
++            let _ = std::fs::remove_file(&*crate::PROCESSED_BACKGROUND_VIDEO_FILE);
+         }
+     }
+     else {
+@@ -54,19 +307,20 @@ pub fn download_background(with_video: bool, _index: u8) -> anyhow::Result<()> {
+ }
+ 
+ #[cached::proc_macro::cached(result)]
+-pub fn get_background_info_multiple() -> anyhow::Result<Vec<BackgroundSpec>> {
+-    let json = serde_json::from_slice::<serde_json::Value>(
++fn get_background_json() -> anyhow::Result<serde_json::Value> {
++    Ok(serde_json::from_slice(
+         minreq::get(get_uri()).with_timeout(15).send()?.as_bytes()
+-    )?;
++    )?)
++}
++
++pub fn get_background_info_multiple() -> anyhow::Result<Vec<BackgroundSpec>> {
++    let json = get_background_json()?;
+ 
+     BackgroundSpec::from_json_all(&json)
+ }
+ 
+-#[cached::proc_macro::cached(result)]
+ pub fn get_background_info(index: u8) -> anyhow::Result<BackgroundSpec> {
+-    let json = serde_json::from_slice::<serde_json::Value>(
+-        minreq::get(get_uri()).with_timeout(15).send()?.as_bytes()
+-    )?;
++    let json = get_background_json()?;
+ 
+     BackgroundSpec::from_json_single(&json, index)
+ }
+@@ -196,7 +450,13 @@ impl BackgroundSpec {
+         {
+             regenerate_image |= overlay.download(&crate::BACKGROUND_OVERLAY_FILE)?;
+             if with_video {
+-                regenerate_image |= video.download(&crate::BACKGROUND_VIDEO_FILE)?;
++                let video_downloaded = video.download(&crate::BACKGROUND_VIDEO_FILE)?;
++
++                if video_downloaded {
++                    let _ = std::fs::remove_file(&*crate::PROCESSED_BACKGROUND_VIDEO_FILE);
++                }
++
++                regenerate_image |= video_downloaded;
+             }
+         }
+ 
+@@ -288,7 +548,21 @@ impl Background {
+ /// Returns true if image exists and is correct
+ fn check_img_file(path: &Path, expected_hash: &str) -> anyhow::Result<bool> {
+     if path.exists() {
+-        let hash = Md5::digest(std::fs::read(path)?);
++        let mut file = std::fs::File::open(path)?;
++        let mut hasher = Md5::new();
++        let mut buffer = [0u8; 64 * 1024];
++
++        loop {
++            let read = file.read(&mut buffer)?;
++
++            if read == 0 {
++                break;
++            }
++
++            hasher.update(&buffer[..read]);
++        }
++
++        let hash = hasher.finalize();
+ 
+         if format!("{hash:x}").eq_ignore_ascii_case(expected_hash) {
+             tracing::debug!("Background picture {path:?} already downloaded. Skipping");
+diff --git a/src/main.rs b/src/main.rs
+index 2fc2321..362c09d 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -80,6 +80,9 @@ lazy_static::lazy_static! {
+     /// Path to the processed `background-video` file. Standard is `$HOME/.cache/honkers-railway-launcher/background-video`
+     pub static ref BACKGROUND_VIDEO_FILE: PathBuf = CACHE_FOLDER.join("background-video");
+ 
++    /// Path to the cached H.264 copy of the background video. Standard is `$HOME/.cache/honkers-railway-launcher/background-video-h264.mp4`
++    pub static ref PROCESSED_BACKGROUND_VIDEO_FILE: PathBuf = CACHE_FOLDER.join("background-video-h264.mp4");
++
+     /// Path to `.keep-background` file. Used to mark launcher that it shouldn't update background picture
+     ///
+     /// Standard is `$HOME/.local/share/honkers-railway-launcher/.keep-background`
+diff --git a/src/ui/main/launch.rs b/src/ui/main/launch.rs
+index 6156a5a..7952028 100644
+--- a/src/ui/main/launch.rs
++++ b/src/ui/main/launch.rs
+@@ -10,6 +10,8 @@ use super::{App, AppMsg};
+ pub fn launch(sender: ComponentSender<App>) {
+     let config = Config::get().unwrap();
+ 
++    sender.input(AppMsg::SetGameRunning(true));
++
+     match config.launcher.behavior {
+         // Disable launch button and show kill game button if behavior set to "Nothing" to prevent
+         // sussy actions
+@@ -51,6 +53,8 @@ pub fn launch(sender: ComponentSender<App>) {
+             });
+         }
+ 
++        sender.input(AppMsg::SetGameRunning(false));
++
+         match config.launcher.behavior {
+             // Enable launch button and hide kill game button if behavior set to "Nothing" after the
+             // game has closed
+diff --git a/src/ui/main/mod.rs b/src/ui/main/mod.rs
+index 8e84345..7e887b3 100644
+--- a/src/ui/main/mod.rs
++++ b/src/ui/main/mod.rs
+@@ -3,6 +3,8 @@ use relm4::actions::*;
+ use gtk::prelude::*;
+ use adw::prelude::*;
+ use gtk::glib::clone;
++use std::sync::{Arc, Mutex};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ 
+ mod repair_game;
+ mod update_patch;
+@@ -40,11 +42,41 @@ relm4::new_stateless_action!(About, WindowActionGroup, "about");
+ pub static mut MAIN_WINDOW: Option<adw::ApplicationWindow> = None;
+ pub static mut PREFERENCES_WINDOW: Option<AsyncController<PreferencesApp>> = None;
+ 
++// Background video looping. GtkMediaFile's built-in loop (GstPlay loop-track,
++// which resets the playbin URI at end-of-stream) stalls the GTK sink for
++// seconds on this file, seeking the visible stream flashes gray, and blending
++// two streams crossfades frames that are hundreds of milliseconds apart.
++// Instead keep two GtkMediaFiles: the hidden one is seeked to the start and
++// paused (pre-rolled on frame 0) while the visible one plays. Shortly before
++// the visible one ends, the hidden one starts playing from frame 0; when the
++// visible one reports end-of-stream the picture switches paintables
++// instantly. The clip's last frame flows into its first frame (they differ by
++// about as much as any two consecutive frames), so the loop is seamless:
++// no freeze, no gray flash, no skipped tail, no blended ghost frames.
++//
++// The start time is scheduled from the stream timestamp rather than counted
++// presented frames: timestamps keep advancing even when GStreamer drops
++// frames under CPU load, while frame counts change from loop to loop.
++// Only one loop timer may be pending at a time, and it is cancelled whenever
++// playback pauses, swaps streams, or switches the video file. Playback also
++// pauses when the main window is minimized or hidden.
++const BACKGROUND_LOOP_LEAD_US: i64 = 40_000;
++const BACKGROUND_LOOP_ARM_WINDOW_US: i64 = 1_000_000;
++
+ pub struct App {
+     progress_bar: AsyncController<ProgressBar>,
+ 
+     toast_overlay: adw::ToastOverlay,
+ 
++    background_streams: [gtk::MediaFile; 2],
++    background_active: usize,
++    background_prepared: [bool; 2],
++    background_incoming_started: Arc<AtomicBool>,
++    background_loop_generation: Arc<AtomicUsize>,
++    background_loop_timer: Arc<Mutex<Option<gtk::glib::SourceId>>>,
++    background_video_path: Option<std::path::PathBuf>,
++    window_background_visible: bool,
++
+     loading: Option<Option<String>>,
+     style: LauncherStyle,
+     use_video_background: bool,
+@@ -52,6 +84,7 @@ pub struct App {
+     state: Option<Box<LauncherState>>,
+ 
+     downloading: bool,
++    game_running: bool,
+     disabled_buttons: bool,
+     kill_game_button: bool,
+     disabled_kill_game_button: bool
+@@ -85,7 +118,16 @@ pub enum AppMsg {
+     SetBackgroundIndex(u8),
+     SetLoadingStatus(Option<Option<String>>),
+ 
++    BackgroundLoopAtEnd {
++        index: usize,
++        generation: usize
++    },
++    BackgroundEnded(usize),
++    BackgroundVideoReady,
++    SetWindowBackgroundVisible(bool),
++
+     SetDownloading(bool),
++    SetGameRunning(bool),
+     DisableButtons(bool),
+     SetKillGameButton(bool),
+     DisableKillGameButton(bool),
+@@ -181,21 +223,9 @@ impl SimpleComponent for App {
+                         set_valign: gtk::Align::Fill,
+                         set_content_fit: gtk::ContentFit::Cover,
+                         #[watch]
+-                        set_visible: model.style == LauncherStyle::Classic && model.use_video_background && model.loading.is_none() && crate::BACKGROUND_VIDEO_FILE.exists(),
+-
+-                        #[wrap(Some)]
+-                        set_paintable = &gtk::MediaFile::for_filename(crate::BACKGROUND_VIDEO_FILE.as_path()) {
+-                            set_muted: true,
+-                            set_loop: true,
+-                            #[watch]
+-                            set_playing: !model.kill_game_button && model.style == LauncherStyle::Classic && model.use_video_background && model.loading.is_none() && crate::BACKGROUND_VIDEO_FILE.exists(),
+-
+-                            connect_error_notify: |mstream| {
+-                                if let Some(err) = mstream.error() {
+-                                    tracing::error!("Background video stream error: {err}");
+-                                }
+-                            }
+-                        }
++                        set_visible: model.background_visible(),
++                        #[watch]
++                        set_paintable: Some(&model.background_streams[model.background_active]),
+                     },
+ 
+                     add_overlay = &gtk::Box {
+@@ -773,7 +803,26 @@ impl SimpleComponent for App {
+     ) -> ComponentParts<Self> {
+         tracing::info!("Initializing main window");
+ 
+-        let model = App {
++        let background_video_path = crate::background::video_playback_path();
++
++        if let Some(path) = &background_video_path {
++            tracing::info!("Using background video {path:?}");
++        }
++
++        let background_streams = [0, 1].map(|_| {
++            let stream = gtk::MediaFile::new();
++            stream.set_muted(true);
++            stream.set_loop(false);
++            if let Some(path) = &background_video_path {
++                stream.set_filename(Some(path.as_path()));
++            }
++            stream
++        });
++        let background_incoming_started = Arc::new(AtomicBool::new(false));
++        let background_loop_generation = Arc::new(AtomicUsize::new(0));
++        let background_loop_timer = Arc::new(Mutex::new(None));
++
++        let mut model = App {
+             progress_bar: ProgressBar::builder()
+                 .launch(ProgressBarInit {
+                     caption: None,
+@@ -785,6 +834,15 @@ impl SimpleComponent for App {
+ 
+             toast_overlay: adw::ToastOverlay::new(),
+ 
++            background_streams,
++            background_active: 0,
++            background_prepared: [false, false],
++            background_incoming_started,
++            background_loop_generation,
++            background_loop_timer,
++            background_video_path,
++            window_background_visible: true,
++
+             loading: Some(None),
+             style: CONFIG.launcher.style,
+             use_video_background: CONFIG.launcher.video_background,
+@@ -792,6 +850,7 @@ impl SimpleComponent for App {
+             state: None,
+ 
+             downloading: false,
++            game_running: false,
+             disabled_buttons: false,
+             kill_game_button: false,
+             disabled_kill_game_button: false
+@@ -804,6 +863,136 @@ impl SimpleComponent for App {
+ 
+         let widgets = view_output!();
+ 
++        for (index, stream) in model.background_streams.iter().enumerate() {
++            // Only one loop timer may be pending at a time. The timestamp
++            // property updates at ~10 Hz; deduplicating the timer prevents
++            // piling up sources in the last second of each loop. Generation
++            // bumps cancel stale timers when playback pauses or swaps streams.
++            let timestamp_sender = sender.clone();
++            let timestamp_generation = model.background_loop_generation.clone();
++            let timestamp_incoming_started = model.background_incoming_started.clone();
++            let timestamp_timer = model.background_loop_timer.clone();
++            stream.connect_timestamp_notify(move |mstream| {
++                if !mstream.is_playing()
++                    || mstream.is_seeking()
++                    || timestamp_incoming_started.load(Ordering::Relaxed)
++                {
++                    return;
++                }
++
++                let duration = mstream.duration();
++                if duration <= 1_000_000 {
++                    return;
++                }
++
++                let remaining = duration.saturating_sub(mstream.timestamp());
++                if remaining > BACKGROUND_LOOP_ARM_WINDOW_US
++                    || remaining <= BACKGROUND_LOOP_LEAD_US
++                {
++                    return;
++                }
++
++                let mut timer = timestamp_timer.lock().unwrap();
++                if timer.is_some() {
++                    return;
++                }
++
++                let delay_ms = ((remaining - BACKGROUND_LOOP_LEAD_US) / 1_000) as u64;
++                let generation = timestamp_generation.load(Ordering::Relaxed);
++                let timer_generation = timestamp_generation.clone();
++                let timer_sender = timestamp_sender.clone();
++                let timer_slot = timestamp_timer.clone();
++
++                let source_id = gtk::glib::timeout_add_local_once(
++                    std::time::Duration::from_millis(delay_ms),
++                    move || {
++                        *timer_slot.lock().unwrap() = None;
++
++                        if timer_generation.load(Ordering::Relaxed) == generation {
++                            timer_sender.input(AppMsg::BackgroundLoopAtEnd {
++                                index,
++                                generation
++                            });
++                        }
++                    }
++                );
++
++                *timer = Some(source_id);
++            });
++
++            stream.connect_ended_notify(clone!(
++                #[strong]
++                sender,
++                move |mstream| {
++                    if mstream.is_ended() {
++                        sender.input(AppMsg::BackgroundEnded(index));
++                    }
++                }
++            ));
++
++            stream.connect_error_notify(|mstream| {
++                if let Some(err) = mstream.error() {
++                    tracing::error!("Background video stream error: {err}");
++                }
++            });
++        }
++
++        {
++            let visible_sender = sender.clone();
++            widgets.main_window.connect_visible_notify(move |window| {
++                let visible = background_window_visible(window);
++
++                visible_sender.input(AppMsg::SetWindowBackgroundVisible(visible));
++            });
++
++            let suspended_sender = sender.clone();
++            widgets.main_window.connect_suspended_notify(move |window| {
++                let visible = background_window_visible(window);
++
++                suspended_sender.input(AppMsg::SetWindowBackgroundVisible(visible));
++            });
++
++            let map_sender = sender.clone();
++            widgets.main_window.connect_map(move |window| {
++                map_sender.input(AppMsg::SetWindowBackgroundVisible(
++                    background_window_visible(window)
++                ));
++            });
++
++            let unmap_sender = sender.clone();
++            widgets.main_window.connect_unmap(move |_| {
++                unmap_sender.input(AppMsg::SetWindowBackgroundVisible(false));
++            });
++
++            let realize_sender = sender.clone();
++            widgets.main_window.connect_realize(move |window| {
++                if let Some(surface) = window.surface() {
++                    if let Ok(toplevel) = surface.downcast::<gtk::gdk::Toplevel>() {
++                        let state_sender = realize_sender.clone();
++                        let state_window = window.clone();
++
++                        toplevel.connect_state_notify(move |toplevel| {
++                            let state = toplevel.state();
++                            let visible = state_window.is_visible()
++                                && state_window.is_mapped()
++                                && !state_window.is_suspended()
++                                && !state.contains(gtk::gdk::ToplevelState::MINIMIZED)
++                                && !state.contains(gtk::gdk::ToplevelState::SUSPENDED);
++
++                            state_sender.input(AppMsg::SetWindowBackgroundVisible(visible));
++                        });
++                    }
++                }
++
++                realize_sender.input(AppMsg::SetWindowBackgroundVisible(
++                    background_window_visible(window)
++                ));
++            });
++        }
++
++        model.prepare_background(1 - model.background_active);
++        model.sync_background();
++
+         // drag-and-drop onto the import button
+         {
+             let drop_target = gtk::DropTarget::new(
+@@ -1044,13 +1233,13 @@ impl SimpleComponent for App {
+ 
+             let mut tasks = Vec::new();
+ 
+-            // Download background picture if needed
++            // Download background picture and prepare its cached H.264 copy
+ 
+-            if download_picture {
+-                tasks.push(std::thread::spawn(clone!(
+-                    #[strong]
+-                    sender,
+-                    move || {
++            tasks.push(std::thread::spawn(clone!(
++                #[strong]
++                sender,
++                move || {
++                    if download_picture {
+                         if let Err(err) = crate::background::download_background(
+                             model.use_video_background,
+                             model.background_index
+@@ -1063,8 +1252,16 @@ impl SimpleComponent for App {
+                             });
+                         }
+                     }
+-                )));
+-            }
++
++                    if model.style == LauncherStyle::Classic && model.use_video_background {
++                        if let Err(err) = crate::background::ensure_cached_h264_video() {
++                            tracing::warn!("Failed to cache H.264 background video; keeping original: {err}");
++                        }
++                    }
++
++                    sender.input(AppMsg::BackgroundVideoReady);
++                }
++            )));
+ 
+             // Update components index
+ 
+@@ -1317,12 +1514,50 @@ impl SimpleComponent for App {
+                 self.loading = status;
+             }
+ 
++            AppMsg::BackgroundLoopAtEnd { index, generation } => {
++                if index == self.background_active
++                    && generation == self.background_loop_generation.load(Ordering::Relaxed)
++                    && !self.background_incoming_started.load(Ordering::Relaxed)
++                    && self.background_should_play()
++                {
++                    self.start_incoming_background();
++                }
++            }
++
++            AppMsg::BackgroundEnded(index) => {
++                if self.background_video_path.is_some() && index == self.background_active {
++                    self.background_loop_generation
++                        .fetch_add(1, Ordering::Relaxed);
++                    self.cancel_background_loop_timer();
++
++                    let old = self.background_active;
++                    self.background_active = 1 - old;
++                    self.background_incoming_started.store(false, Ordering::Relaxed);
++                    self.background_prepared[self.background_active] = false;
++
++                    self.background_streams[old].set_playing(false);
++                    self.prepare_background(old);
++                }
++            }
++
++            AppMsg::BackgroundVideoReady => {
++                self.reload_background_video();
++            }
++
++            AppMsg::SetWindowBackgroundVisible(visible) => {
++                self.window_background_visible = visible;
++            }
++
+             AppMsg::SetLauncherStyle(style) => {
+                 self.style = style;
++                self.prepare_cached_h264_video_async(&sender);
++                self.reload_background_video();
+             }
+ 
+             AppMsg::SetVideoBackground(use_video) => {
+                 self.use_video_background = use_video;
++                self.prepare_cached_h264_video_async(&sender);
++                self.reload_background_video();
+             }
+ 
+             AppMsg::SetBackgroundIndex(bg_idx) => {
+@@ -1333,6 +1568,10 @@ impl SimpleComponent for App {
+                 self.downloading = state;
+             }
+ 
++            AppMsg::SetGameRunning(running) => {
++                self.game_running = running;
++            }
++
+             AppMsg::DisableButtons(state) => {
+                 self.disabled_buttons = state;
+             }
+@@ -1534,10 +1773,159 @@ impl SimpleComponent for App {
+                 description
+             } => self.toast(title, description)
+         }
++
++        self.sync_background();
++    }
++}
++
++fn background_window_visible(window: &adw::ApplicationWindow) -> bool {
++    if !window.is_visible() || !window.is_mapped() || window.is_suspended() {
++        return false;
++    }
++
++    match window
++        .surface()
++        .and_then(|surface| surface.downcast::<gtk::gdk::Toplevel>().ok())
++    {
++        Some(toplevel) => {
++            let state = toplevel.state();
++
++            !state.contains(gtk::gdk::ToplevelState::MINIMIZED)
++                && !state.contains(gtk::gdk::ToplevelState::SUSPENDED)
++        }
++        None => true
+     }
+ }
+ 
+ impl App {
++    fn background_visible(&self) -> bool {
++        self.style == LauncherStyle::Classic
++            && self.use_video_background
++            && self.loading.is_none()
++            && !self.downloading
++            && !self.game_running
++            && self.background_video_path.is_some()
++    }
++
++    fn background_should_play(&self) -> bool {
++        self.background_visible()
++            && self.window_background_visible
++            && !self.kill_game_button
++    }
++
++    fn cancel_background_loop_timer(&self) {
++        if let Some(source_id) = self.background_loop_timer.lock().unwrap().take() {
++            source_id.remove();
++        }
++    }
++
++    fn prepare_cached_h264_video_async(&self, sender: &ComponentSender<App>) {
++        if self.style != LauncherStyle::Classic || !self.use_video_background {
++            return;
++        }
++
++        if crate::background::video_cache_is_ready() {
++            return;
++        }
++
++        let sender = sender.clone();
++
++        std::thread::spawn(move || {
++            if let Err(err) = crate::background::ensure_cached_h264_video() {
++                tracing::warn!(
++                    "Failed to cache H.264 background video; keeping original: {err}"
++                );
++            }
++
++            sender.input(AppMsg::BackgroundVideoReady);
++        });
++    }
++
++    fn reload_background_video(&mut self) {
++        let path = crate::background::video_playback_path();
++
++        if self.background_video_path == path {
++            return;
++        }
++
++        match &path {
++            Some(path) => tracing::info!("Switching background video to {path:?}"),
++            None => tracing::info!("Disabling background video")
++        }
++
++        self.background_loop_generation
++            .fetch_add(1, Ordering::Relaxed);
++        self.cancel_background_loop_timer();
++        self.background_incoming_started.store(false, Ordering::Relaxed);
++
++        for stream in &self.background_streams {
++            stream.set_playing(false);
++            stream.set_filename(path.as_deref());
++        }
++
++        self.background_video_path = path;
++        self.background_active = 0;
++        self.background_prepared = [false, false];
++    }
++
++    fn prepare_background(&mut self, index: usize) {
++        if self.background_video_path.is_none()
++            || self.background_prepared[index]
++            || index == self.background_active
++        {
++            return;
++        }
++
++        // Seek to the start while paused so the first frame is decoded and
++        // sitting in the sink, ready to show the instant we switch to it.
++        self.background_streams[index].seek(0);
++        self.background_streams[index].set_playing(false);
++        self.background_prepared[index] = true;
++    }
++
++    fn start_incoming_background(&mut self) {
++        let incoming = 1 - self.background_active;
++
++        if self.background_incoming_started.load(Ordering::Relaxed)
++            || !self.background_prepared[incoming]
++        {
++            return;
++        }
++
++        self.background_loop_generation
++            .fetch_add(1, Ordering::Relaxed);
++        self.cancel_background_loop_timer();
++        self.background_incoming_started.store(true, Ordering::Relaxed);
++        self.background_prepared[incoming] = false;
++    }
++
++    fn sync_background(&mut self) {
++        let should_play = self.background_should_play();
++
++        if !should_play {
++            self.background_loop_generation
++                .fetch_add(1, Ordering::Relaxed);
++            self.cancel_background_loop_timer();
++            self.background_incoming_started.store(false, Ordering::Relaxed);
++        }
++
++        if should_play && !self.background_incoming_started.load(Ordering::Relaxed) {
++            let incoming = 1 - self.background_active;
++            self.prepare_background(incoming);
++        }
++
++        for (index, stream) in self.background_streams.iter().enumerate() {
++            let stream_should_play = should_play
++                && (index == self.background_active
++                    || (index == 1 - self.background_active
++                        && self.background_incoming_started.load(Ordering::Relaxed)));
++
++            if stream.is_playing() != stream_should_play {
++                stream.set_playing(stream_should_play);
++            }
++        }
++    }
++
+     pub fn toast<T: AsRef<str>>(&mut self, title: T, description: Option<T>) {
+         let toast = adw::Toast::new(title.as_ref());
+ 

@@ -1,0 +1,374 @@
+name: Build patched Honkers AppImage
+
+on:
+  schedule:
+    # Daily check for a new upstream Honkers release.
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Upstream Honkers tag (leave blank for latest release)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: patched-honkers-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: an-anime-team/the-honkers-railway-launcher
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.upstream.outputs.tag }}
+      release_tag: ${{ steps.upstream.outputs.release_tag }}
+      should_build: ${{ steps.upstream.outputs.should_build }}
+    steps:
+      - name: Resolve upstream tag and check existing release
+        id: upstream
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$INPUT_UPSTREAM_TAG" ]; then
+            tag="$INPUT_UPSTREAM_TAG"
+          else
+            tag=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')
+          fi
+
+          if ! [[ "$tag" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
+            echo "Invalid upstream tag: $tag" >&2
+            exit 1
+          fi
+
+          release_tag="${tag}-patched"
+          echo "Upstream tag: $tag"
+          echo "Release tag: $release_tag"
+
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $release_tag already exists; skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "No existing release for $release_tag; build required."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:26.04
+      env:
+        DEBIAN_FRONTEND: noninteractive
+    env:
+      UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+      RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            cmake \
+            curl \
+            file \
+            git \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-extra \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-ugly \
+            gstreamer1.0-tools \
+            libadwaita-1-dev \
+            libgdk-pixbuf-2.0-dev \
+            libgtk-4-dev \
+            pkg-config \
+            protobuf-compiler \
+            python3 \
+            squashfs-tools \
+            webp-pixbuf-loader \
+            xz-utils
+
+      - name: Checkout automation repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch upstream Honkers source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          git clone --depth 1 --branch "$UPSTREAM_TAG" \
+            "https://github.com/${UPSTREAM_REPO}.git" work/honkers
+          git -C work/honkers log -1 --format='%H %ci %s'
+
+      - name: Fetch matching sophon-tools source
+        shell: bash
+        run: bash scripts/fetch-git-dependency.sh sophon-lib work/sophon-tools
+
+      - name: Fetch matching anime-launcher-sdk source
+        shell: bash
+        run: bash scripts/fetch-git-dependency.sh anime-launcher-sdk work/anime-launcher-sdk
+
+      - name: Apply patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C work/sophon-tools apply --check "$GITHUB_WORKSPACE/patches/sophon-installer-excluded-assets.patch"
+          git -C work/sophon-tools apply "$GITHUB_WORKSPACE/patches/sophon-installer-excluded-assets.patch"
+
+          git -C work/honkers apply --check "$GITHUB_WORKSPACE/patches/honkers-repair-blacklist.patch"
+          git -C work/honkers apply "$GITHUB_WORKSPACE/patches/honkers-repair-blacklist.patch"
+
+          git -C work/honkers apply --check "$GITHUB_WORKSPACE/patches/honkers-background-video-loop.patch"
+          git -C work/honkers apply "$GITHUB_WORKSPACE/patches/honkers-background-video-loop.patch"
+
+          git -C work/honkers apply --check "$GITHUB_WORKSPACE/patches/honkers-game-command-example.patch"
+          git -C work/honkers apply "$GITHUB_WORKSPACE/patches/honkers-game-command-example.patch"
+
+          git -C work/honkers apply --check "$GITHUB_WORKSPACE/patches/honkers-toggle-lockout.patch"
+          git -C work/honkers apply "$GITHUB_WORKSPACE/patches/honkers-toggle-lockout.patch"
+
+          git -C work/honkers apply --check "$GITHUB_WORKSPACE/patches/honkers-icon-resource-path.patch"
+          git -C work/honkers apply "$GITHUB_WORKSPACE/patches/honkers-icon-resource-path.patch"
+
+          git -C work/anime-launcher-sdk apply --check "$GITHUB_WORKSPACE/patches/sdk-star-rail-command-launch-args.patch"
+          git -C work/anime-launcher-sdk apply "$GITHUB_WORKSPACE/patches/sdk-star-rail-command-launch-args.patch"
+
+          cat >> work/honkers/Cargo.toml <<'EOF'
+
+          [patch."https://github.com/dawn-winery/sophon-tools.git"]
+          sophon-lib = { path = "../sophon-tools/sophon-lib" }
+
+          [patch."https://github.com/an-anime-team/anime-launcher-sdk"]
+          anime-launcher-sdk = { path = "../anime-launcher-sdk" }
+          EOF
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/honkers/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('work/honkers/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd work/honkers
+          cargo build --release
+
+      - name: Package AppImage
+        shell: bash
+        env:
+          ARCH: x86_64
+        run: |
+          set -euo pipefail
+          export PATH="/usr/sbin:$PATH"
+          export VERSION="$UPSTREAM_TAG"
+
+          APPDIR="$GITHUB_WORKSPACE/AppDir"
+          ICON_NAME="moe.launcher.the-honkers-railway-launcher"
+          ASSET_NAME="Honkers-Railway-Launcher-${UPSTREAM_TAG}-patched-x86_64.AppImage"
+
+          mkdir -p \
+            "$APPDIR/usr/bin" \
+            "$APPDIR/usr/share/applications" \
+            "$APPDIR/usr/share/icons/hicolor/512x512/apps" \
+            dist tools
+
+          install -m 755 work/honkers/target/release/honkers-railway-launcher \
+            "$APPDIR/usr/bin/honkers-railway-launcher"
+          install -m 755 packaging/AppRun "$APPDIR/AppRun"
+          install -m 644 packaging/moe.launcher.the-honkers-railway-launcher.desktop \
+            "$APPDIR/$ICON_NAME.desktop"
+          install -m 644 packaging/moe.launcher.the-honkers-railway-launcher.desktop \
+            "$APPDIR/usr/share/applications/$ICON_NAME.desktop"
+          install -m 644 work/honkers/assets/images/icon.png "$APPDIR/$ICON_NAME.png"
+          install -m 644 work/honkers/assets/images/icon.png "$APPDIR/.DirIcon"
+          install -m 644 work/honkers/assets/images/icon.png \
+            "$APPDIR/usr/share/icons/hicolor/512x512/apps/$ICON_NAME.png"
+          install -Dm644 LICENSE "$APPDIR/usr/share/licenses/honkers-railway-launcher/LICENSE"
+
+          # Bundle the GStreamer plugins and tool needed for the WebM/H.264
+          # background video and the WebP pixbuf loader with their
+          # non-baseline shared libraries.
+          mkdir -p "$APPDIR/usr/lib/gstreamer-1.0"
+
+          if [ ! -x /usr/bin/gst-launch-1.0 ]; then
+            echo "gst-launch-1.0 not found" >&2
+            exit 1
+          fi
+          install -m 755 /usr/bin/gst-launch-1.0 "$APPDIR/usr/bin/gst-launch-1.0"
+
+          GST_PLUGIN_DIR=$(find /usr/lib -type d -path '*/gstreamer-1.0' | head -n 1)
+          if [ -z "$GST_PLUGIN_DIR" ]; then
+            echo "GStreamer plugin directory not found" >&2
+            exit 1
+          fi
+
+          for plugin in \
+            libgstcoreelements.so \
+            libgstplayback.so \
+            libgsttypefindfunctions.so \
+            libgstaudioconvert.so \
+            libgstaudioresample.so \
+            libgstvolume.so \
+            libgstvideoconvertscale.so \
+            libgstapp.so \
+            libgstgio.so \
+            libgstogg.so \
+            libgstvorbis.so \
+            libgstopus.so \
+            libgstmatroska.so \
+            libgstisomp4.so \
+            libgstvpx.so \
+            libgstautodetect.so \
+            libgstopenh264.so \
+            libgstvideoparsersbad.so \
+            libgstx264.so \
+            libgstva.so \
+            libgstnvcodec.so; do
+            if [ ! -f "$GST_PLUGIN_DIR/$plugin" ]; then
+              echo "Missing GStreamer plugin: $plugin" >&2
+              exit 1
+            fi
+            install -m 644 "$GST_PLUGIN_DIR/$plugin" "$APPDIR/usr/lib/gstreamer-1.0/$plugin"
+          done
+
+          WEBP_LOADER=$(find /usr/lib -path '*/gdk-pixbuf-2.0/*/loaders/libpixbufloader-webp.so' | head -n 1)
+          if [ -z "$WEBP_LOADER" ]; then
+            echo "WebP gdk-pixbuf loader not found" >&2
+            exit 1
+          fi
+          PIXBUF_DIR="$APPDIR/usr/lib/gdk-pixbuf-2.0/2.10.0"
+          mkdir -p "$PIXBUF_DIR/loaders"
+          install -m 644 "$WEBP_LOADER" "$PIXBUF_DIR/loaders/libpixbufloader-webp.so"
+
+          GDK_PIXBUF_QUERY=$(command -v gdk-pixbuf-query-loaders 2>/dev/null || true)
+          if [ -z "$GDK_PIXBUF_QUERY" ]; then
+            GDK_PIXBUF_QUERY=$(find /usr/lib -type f -name 'gdk-pixbuf-query-loaders' | head -n 1)
+          fi
+          if [ -z "$GDK_PIXBUF_QUERY" ]; then
+            echo "gdk-pixbuf-query-loaders not found" >&2
+            exit 1
+          fi
+          "$GDK_PIXBUF_QUERY" "$WEBP_LOADER" \
+            | sed "s|$WEBP_LOADER|@APPDIR@/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-webp.so|g" \
+            > "$PIXBUF_DIR/webp-loaders.cache"
+
+          should_bundle_lib() {
+            case "$1" in
+              libvpx.so.*|libogg.so.*|libopus.so.*|libvorbis.so.*|libvorbisenc.so.*) return 0 ;;
+              libwebp.so.*|libwebpdemux.so.*|libwebpmux.so.*|libsharpyuv.so.*) return 0 ;;
+              libbz2.so.*|liblzma.so.*) return 0 ;;
+              libx264.so.*|libopenh264.so.*) return 0 ;;
+              libgstcodecparsers-1.0.so.*|libgstcodecs-1.0.so.*) return 0 ;;
+              libgstva-1.0.so.*|libgstcuda-1.0.so.*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          copy_deps() {
+            ldd "$1" 2>/dev/null | awk '/=> \// {print $3}' | while read -r dep; do
+              base=$(basename "$dep")
+              if ! should_bundle_lib "$base"; then
+                continue
+              fi
+              if [ ! -e "$APPDIR/usr/lib/$base" ]; then
+                cp -L "$dep" "$APPDIR/usr/lib/$base"
+                chmod 644 "$APPDIR/usr/lib/$base"
+              fi
+            done
+          }
+
+          for f in "$APPDIR/usr/lib/gstreamer-1.0/"*.so "$PIXBUF_DIR/loaders/"*.so; do
+            copy_deps "$f"
+          done
+          echo "Bundled libraries:"
+          find "$APPDIR/usr/lib" -maxdepth 2 -type f | sort
+
+          curl -fsSL -o tools/appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x tools/appimagetool-x86_64.AppImage
+
+          ASSET="dist/$ASSET_NAME"
+          APPIMAGE_EXTRACT_AND_RUN=1 tools/appimagetool-x86_64.AppImage \
+            --no-appstream "$APPDIR" "$ASSET"
+
+          (cd dist && sha256sum "$ASSET_NAME" > SHA256SUMS)
+          cat dist/SHA256SUMS
+          ls -lh "$ASSET"
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: patched-appimage
+          path: |
+            dist/*.AppImage
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download AppImage artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: patched-appimage
+          path: dist
+
+      - name: Create GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+          UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ASSET=$(ls dist/*.AppImage | head -n 1)
+          CHECKSUM=$(awk '{print $1}' dist/SHA256SUMS)
+
+          NOTES=$(cat <<NOTES
+          Automated patched AppImage build.
+
+          - Upstream tag: \`${UPSTREAM_TAG}\`
+          - Upstream repository: https://github.com/${UPSTREAM_REPO}
+          - Repair reads \`StarRail_Data/Persistent/DownloadBlacklist.json\` and does not download or repair blacklisted assets. Repair errors are shown as a toast and the repair screen always resets cleanly.
+          - Classic background video loops seamlessly from a cached 1920x1080 30 fps H.264 (CRF 16) copy with hardware decoding (falling back to the original WebM), and pauses when minimized, hidden, or during repairs, updates, downloads, and gameplay.
+          - Game command now works without \`%command%\`: enter a prefix such as \`gamemoderun\` and the game command (with launch arguments) is appended automatically. \`%command%\` still works for custom placement, and \`%launch_args%\` is not duplicated.
+          - Enabled enhancement toggles (Gamemode, Gamescope, Wine Wayland, Sandbox) can now be turned off even if the helper tool is uninstalled.
+          - Both the app icon and bundled action icons are registered correctly.
+          - Bundles the GStreamer WebM/VP9/Opus/H.264 plugins, \`gst-launch-1.0\`, and the WebP image loader, so they don't need to be installed system-wide.
+          - SHA-256: \`${CHECKSUM}\`
+          NOTES
+          )
+          NOTES=$(printf '%s\n' "$NOTES" | sed 's/^          //')
+
+          gh release create "$RELEASE_TAG" "$ASSET" dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Honkers Railway Launcher ${UPSTREAM_TAG} (patched AppImage)" \
+            --notes "$NOTES"

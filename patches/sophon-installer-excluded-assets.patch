@@ -1,0 +1,66 @@
+diff --git a/sophon-lib/src/installer.rs b/sophon-lib/src/installer.rs
+index 2e3aa7a..5e8f60a 100644
+--- a/sophon-lib/src/installer.rs
++++ b/sophon-lib/src/installer.rs
+@@ -147,11 +147,19 @@ struct DownloadIndex<'a> {
+ }
+ 
+ impl<'a> DownloadIndex<'a> {
+-    fn new(download_info: &'a SophonDownloadInfo, manifest: &'a SophonManifestProto) -> Self {
++    fn new(
++        download_info: &'a SophonDownloadInfo,
++        manifest: &'a SophonManifestProto,
++        excluded_assets: &HashSet<String>,
++    ) -> Self {
+         let mut chunks_info = HashMap::new();
+         let mut files = HashMap::with_capacity(manifest.assets.len());
+ 
+         for file_manifest in &manifest.assets {
++            if excluded_assets.contains(file_manifest.asset_name.as_str()) {
++                continue;
++            }
++
+             for chunk_manifest in &file_manifest.asset_chunks {
+                 let chunk_files_list = chunks_info
+                     .entry(&chunk_manifest.chunk_name)
+@@ -318,6 +326,11 @@ pub struct SophonInstaller {
+     pub skip_download_repair: bool,
+     /// Will report broken files if this is enabled
+     pub mode_repair: bool,
++    /// Assets (by manifest name, e.g. `StarRail_Data/...`) that must not be
++    /// downloaded or repaired, e.g. files listed in the game's
++    /// `DownloadBlacklist.json` after using the in-game feature that removes
++    /// previous mission resources.
++    pub excluded_assets: HashSet<String>,
+ }
+ 
+ impl SophonInstaller {
+@@ -340,6 +353,7 @@ impl SophonInstaller {
+             skip_download_repair: false,
+             last_file_suffix: Some("globalgamemanagers".to_owned()),
+             mode_repair: false,
++            excluded_assets: HashSet::new(),
+         })
+     }
+ 
+@@ -451,7 +465,9 @@ impl SophonInstaller {
+         let total_threads =
+             NonZeroUsize::new(download_threads.get() + assembly_threads.get()).expect("NonZero + NonZero is NonZero, unless the numbers are extremely high, close to 2^62 high");
+ 
+-        let mut download_index = DownloadIndex::new(&self.download_info, &self.manifest);
++        let mut download_index =
++            DownloadIndex::new(&self.download_info, &self.manifest, &self.excluded_assets);
++
+         tracing::info!(
+             "{} Chunks to download, {} Files to install, {} total bytes",
+             download_index.chunks_used_in.len(),
+@@ -697,7 +713,8 @@ impl SophonInstaller {
+     ) {
+         tracing::debug!("Starting multithreaded predownload");
+ 
+-        let download_index = DownloadIndex::new(&self.download_info, &self.manifest);
++        let download_index =
++            DownloadIndex::new(&self.download_info, &self.manifest, &self.excluded_assets);
+         tracing::info!(
+             "{} Chunks to download, {} total bytes",
+             download_index.chunks_used_in.len(),

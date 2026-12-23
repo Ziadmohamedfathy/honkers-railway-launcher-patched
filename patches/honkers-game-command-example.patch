@@ -1,0 +1,1934 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 1aa8abf..d4ae1e5 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -40,6 +40,7 @@ whatadistro = "0.1.0"
+ serde_json = "1.0"
+ anyhow = "1.0"
+ lazy_static = "1.5.0"
++zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
+ cached = { version = "0.55", features = ["proc_macro"] }
+ md-5 = { version = "0.10", features = ["asm"] }
+ enum-ordinalize = "4.3"
+diff --git a/assets/locales/en/enhancements.ftl b/assets/locales/en/enhancements.ftl
+index ce31892..1089924 100644
+--- a/assets/locales/en/enhancements.ftl
++++ b/assets/locales/en/enhancements.ftl
+@@ -37,6 +37,9 @@ gamemode-description = Prioritize the game over the rest of the processes
+ gamescope = Gamescope
+ gamescope-description = Gamescope is a tool from Valve that allows for games to run in an isolated Xwayland instance and supports AMD, Intel, and Nvidia GPUs
+ 
++no-sleep = No Sleep
++no-sleep-description = Prevent the system from suspending or locking the screen while the game is running
++
+ gpu-device = GPU
+ gpu-description = Select which GPU to launch the game on. Forces the Vulkan device so the game uses the selected GPU on hybrid laptops. Restart the game to apply.
+ gpu-integrated = Integrated (default)
+diff --git a/assets/locales/en/environment.ftl b/assets/locales/en/environment.ftl
+index 6545a14..70327a0 100644
+--- a/assets/locales/en/environment.ftl
++++ b/assets/locales/en/environment.ftl
+@@ -5,3 +5,40 @@ new-variable = New variable
+ name = Name
+ value = Value
+ add = Add
++
++game-arguments = Game arguments (appended to game launch command)
++game-arguments-placeholder = Put here the launcher arguments
++game-arguments-help = Use the Game arguments to be called after the launch command, for instance: -nolauncher to skip the launcher in some games, etc.
++game-arguments-error-command = The %command% syntax from Steam is not valid as game arguments.
++game-arguments-error-env = Environment variables must be configured in the table below.
++
++wrapper-command = Wrapper command:
++wrapper-column = Wrapper
++arguments-column = Arguments
++wrapper-new-placeholder = New wrapper
++wrapper-arguments-placeholder = Wrapper arguments
++wrapper-info = Arguments example: --arg; --extra-file="file-path/ with/spaces"
++wrapper-warning = Warning: Make sure to quote args with spaces! E.g.: "path/with spaces/"
++wrapper-empty-error = Wrapper command can't be empty
++
++env-variables = Environment variables
++env-variables-description = Set environment variables to append to the command.
++env-variables-example = Do NOT include the "=" sign, e.g: for a setting like "MY_FLAG=123", set MY_FLAG in NAME and 123 in VALUE.
++env-add-new = Add new variable
++env-name-placeholder = NAME
++env-value-placeholder = VALUE
++env-bulk-edit = Bulk edit
++env-bulk-edit-description = Edit one variable per line in KEY=VALUE format.
++env-bulk-edit-error = Some variables are incorrect. Please check that all lines follow the KEY=VALUE format.
++env-clear-all = Clear all
++env-clear-all-confirm = Are you sure you want to clear all environment variables?
++env-error-empty-key = Variable names can't be empty
++env-error-equal-sign = Variable names can't contain the "=" sign
++env-error-space = Variable names can't contain spaces
++env-error-duplicate = A variable with this name already exists
++env-edit = Edit
++env-remove = Remove
++env-duplicate = Duplicate
++env-cancel = Cancel
++env-warning = Warning
++env-confirm = Confirm
+diff --git a/src/ui/main/launch.rs b/src/ui/main/launch.rs
+index 7952028..5e0a258 100644
+--- a/src/ui/main/launch.rs
++++ b/src/ui/main/launch.rs
+@@ -1,14 +1,147 @@
++use std::collections::HashMap;
++use std::time::Duration;
++
+ use relm4::prelude::*;
+ use gtk::prelude::*;
+ use anime_launcher_sdk::config::ConfigExt;
+ use anime_launcher_sdk::star_rail::config::Config;
+ use anime_launcher_sdk::star_rail::config::schema::prelude::LauncherBehavior;
++use zbus::blocking::{connection::Builder, Connection, Proxy};
++use zbus::zvariant::{OwnedFd, OwnedObjectPath, Value};
+ 
+ use crate::*;
+ use super::{App, AppMsg};
+ 
++const PORTAL_BUS_NAME: &str = "org.freedesktop.portal.Desktop";
++const PORTAL_OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
++const PORTAL_INHIBIT_INTERFACE: &str = "org.freedesktop.portal.Inhibit";
++const PORTAL_REQUEST_INTERFACE: &str = "org.freedesktop.portal.Request";
++
++const PORTAL_INHIBIT_FLAG_SUSPEND: u32 = 4;
++const PORTAL_INHIBIT_FLAG_IDLE: u32 = 8;
++
++const LOGIND_BUS_NAME: &str = "org.freedesktop.login1";
++const LOGIND_OBJECT_PATH: &str = "/org/freedesktop/login1";
++const LOGIND_MANAGER_INTERFACE: &str = "org.freedesktop.login1.Manager";
++
++/// Keeps the system from suspending or locking the screen while the game runs.
++/// Uses the XDG desktop portal first and falls back to systemd-logind.
++struct SleepInhibitor {
++    portal_connection: Option<Connection>,
++    portal_request: Option<OwnedObjectPath>,
++    logind_fd: Option<OwnedFd>
++}
++
++impl SleepInhibitor {
++    fn acquire() -> Self {
++        let mut inhibitor = Self {
++            portal_connection: None,
++            portal_request: None,
++            logind_fd: None
++        };
++
++        match inhibitor.inhibit_portal() {
++            Ok(()) => return inhibitor,
++
++            Err(err) => tracing::warn!(
++                "Failed to inhibit sleep via XDG portal: {err}; trying logind"
++            )
++        }
++
++        if let Err(err) = inhibitor.inhibit_logind() {
++            tracing::warn!("Failed to inhibit sleep via logind: {err}");
++        }
++
++        inhibitor
++    }
++
++    fn inhibit_portal(&mut self) -> anyhow::Result<()> {
++        let connection = Builder::session()?
++            .method_timeout(Duration::from_secs(5))
++            .build()?;
++
++        let proxy = Proxy::new(
++            &connection,
++            PORTAL_BUS_NAME,
++            PORTAL_OBJECT_PATH,
++            PORTAL_INHIBIT_INTERFACE
++        )?;
++
++        let options: HashMap<&str, Value<'_>> = HashMap::from([
++            ("reason", Value::from("Game is running"))
++        ]);
++
++        let request: OwnedObjectPath = proxy.call(
++            "Inhibit",
++            &(
++                "",
++                PORTAL_INHIBIT_FLAG_SUSPEND | PORTAL_INHIBIT_FLAG_IDLE,
++                options
++            )
++        )?;
++
++        self.portal_connection = Some(connection);
++        self.portal_request = Some(request);
++
++        tracing::info!("Inhibiting sleep and screen locking via XDG portal");
++
++        Ok(())
++    }
++
++    fn inhibit_logind(&mut self) -> anyhow::Result<()> {
++        let connection = Builder::system()?
++            .method_timeout(Duration::from_secs(5))
++            .build()?;
++
++        let proxy = Proxy::new(
++            &connection,
++            LOGIND_BUS_NAME,
++            LOGIND_OBJECT_PATH,
++            LOGIND_MANAGER_INTERFACE
++        )?;
++
++        let fd: OwnedFd = proxy.call(
++            "Inhibit",
++            &(
++                "sleep:idle",
++                "Honkers Railway Launcher",
++                "Game is running",
++                "block"
++            )
++        )?;
++
++        self.logind_fd = Some(fd);
++
++        tracing::info!("Inhibiting sleep and screen locking via logind");
++
++        Ok(())
++    }
++}
++
++impl Drop for SleepInhibitor {
++    fn drop(&mut self) {
++        if let (Some(connection), Some(request)) = (&self.portal_connection, self.portal_request.take()) {
++            if let Ok(proxy) = Proxy::new(
++                connection,
++                PORTAL_BUS_NAME,
++                request.as_str(),
++                PORTAL_REQUEST_INTERFACE
++            ) {
++                if let Err(err) = proxy.call_method("Close", &()) {
++                    tracing::warn!("Failed to close XDG portal inhibit request: {err}");
++                }
++            }
++        }
++
++        // Dropping the logind fd releases its inhibitor lock.
++        self.logind_fd = None;
++        self.portal_connection = None;
++    }
++}
++
+ pub fn launch(sender: ComponentSender<App>) {
+     let config = Config::get().unwrap();
++    let no_sleep = config.game.enhancements.no_sleep;
+ 
+     sender.input(AppMsg::SetGameRunning(true));
+ 
+@@ -25,10 +158,17 @@ pub fn launch(sender: ComponentSender<App>) {
+     }
+ 
+     std::thread::spawn(move || {
+-        // Workaround of an issue appeared in 1.2 game update with lowercased
+-        // telemetry.dll file This block will eventually be removed
+-        let result = Config::get()
+-            .and_then(|config| {
++        let result = {
++            // Keep the inhibitor alive only while the game process is running.
++            let _sleep_inhibitor = if no_sleep {
++                Some(SleepInhibitor::acquire())
++            } else {
++                None
++            };
++
++            // Workaround of an issue appeared in 1.2 game update with lowercased
++            // telemetry.dll file This block will eventually be removed
++            (|| -> anyhow::Result<()> {
+                 let telemetry = config
+                     .game
+                     .path
+@@ -39,11 +179,10 @@ pub fn launch(sender: ComponentSender<App>) {
+                     std::fs::remove_file(telemetry)?;
+                 }
+ 
+-                Ok(())
+-            })
+-            .and_then(|_| anime_launcher_sdk::star_rail::game::run());
++                anime_launcher_sdk::star_rail::game::run()
++            })()
++        };
+ 
+-        // if let Err(err) = anime_launcher_sdk::star_rail::game::run() {
+         if let Err(err) = result {
+             tracing::error!("Failed to launch game: {err}");
+ 
+diff --git a/src/ui/preferences/enhancements/environment.rs b/src/ui/preferences/enhancements/environment.rs
+index 7f813ef..e5c95b0 100644
+--- a/src/ui/preferences/enhancements/environment.rs
++++ b/src/ui/preferences/enhancements/environment.rs
+@@ -1,64 +1,529 @@
++use std::collections::HashMap;
++
+ use relm4::prelude::*;
+ use adw::prelude::*;
++use anime_launcher_sdk::star_rail::config::schema::game::Wrapper as GameWrapper;
+ 
+ use crate::*;
+ use super::EnhancementsAppMsg;
+ 
+-#[derive(Debug)]
+-struct Variable {
+-    key: String,
+-    value: String
++const WRAPPER_NAME_WIDTH: i32 = 170;
++const ENV_NAME_WIDTH: i32 = 190;
++const CONNECTOR_WIDTH: i32 = 12;
++
++#[derive(Debug, Clone)]
++struct WrapperEntry {
++    exe: String,
++    args: String
+ }
+ 
+-#[relm4::factory(async)]
+-impl AsyncFactoryComponent for Variable {
+-    type CommandOutput = ();
+-    type Init = (String, String);
+-    type Input = EnvironmentPageMsg;
+-    type Output = EnvironmentPageMsg;
+-    type ParentWidget = adw::PreferencesGroup;
++fn preferences_window() -> Option<adw::PreferencesWindow> {
++    #[allow(static_mut_refs)]
++    unsafe {
++        crate::ui::preferences::main::PREFERENCES_WINDOW
++            .as_ref()
++            .cloned()
++    }
++}
+ 
+-    view! {
+-        root = adw::ActionRow {
+-            set_title: &self.key,
+-            set_subtitle: &self.value,
++fn show_info_dialog(title: &str, body: &str) {
++    let dialog = adw::AlertDialog::new(Some(title), Some(body));
++
++    dialog.add_response("close", &tr!("close", { "form" = "noun" }));
++    dialog.set_close_response("close");
++    dialog.set_default_response(Some("close"));
++
++    let parent = preferences_window();
++
++    dialog.present(parent.as_ref());
++}
++
++fn make_icon_button(icon: &str, tooltip: &str) -> gtk::Button {
++    let button = gtk::Button::from_icon_name(icon);
++
++    button.add_css_class("flat");
++    button.set_valign(gtk::Align::Center);
++    button.set_tooltip_text(Some(tooltip));
++
++    button
++}
++
++fn make_entry(placeholder: &str, width: Option<i32>) -> gtk::Entry {
++    let entry = gtk::Entry::new();
++
++    entry.set_placeholder_text(Some(placeholder));
++
++    match width {
++        Some(width) => {
++            entry.set_width_request(width);
++            entry.set_hexpand(false);
++        },
++        None => entry.set_hexpand(true)
++    }
++
++    entry
++}
++
++fn make_cell_label(text: &str, width: Option<i32>, dim: bool) -> gtk::Label {
++    let label = gtk::Label::new(Some(text));
++
++    label.set_xalign(0.0);
++    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
++
++    match width {
++        Some(width) => label.set_width_request(width),
++        None => label.set_hexpand(true)
++    }
++
++    if dim {
++        label.add_css_class("dim-label");
++    }
++
++    if !text.is_empty() {
++        label.set_tooltip_text(Some(text));
++    }
+ 
+-            add_suffix = &gtk::Button {
+-                set_icon_name: "user-trash-symbolic",
+-                add_css_class: "flat",
+-                set_valign: gtk::Align::Center,
++    label
++}
++
++fn make_actions_box() -> gtk::Box {
++    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
++
++    actions.set_valign(gtk::Align::Center);
++
++    actions
++}
++
++fn make_equals_label() -> gtk::Label {
++    let label = gtk::Label::new(Some("="));
++
++    label.set_width_request(CONNECTOR_WIDTH);
++    label.set_xalign(0.5);
++    label.add_css_class("dim-label");
++
++    label
++}
++
++fn make_row_box() -> gtk::Box {
++    let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
++
++    row_box.set_margin_top(6);
++    row_box.set_margin_bottom(6);
++    row_box.set_margin_start(12);
++    row_box.set_margin_end(6);
++
++    row_box
++}
++
++fn make_row(child: &impl IsA<gtk::Widget>) -> gtk::ListBoxRow {
++    let row = gtk::ListBoxRow::new();
++
++    row.set_activatable(false);
++    row.set_selectable(false);
++    row.set_child(Some(child));
++
++    row
++}
++
++fn make_message_label() -> gtk::Label {
++    let label = gtk::Label::new(None);
++
++    label.set_wrap(true);
++    label.set_xalign(0.0);
++    label.set_hexpand(true);
++    label.add_css_class("error");
++    label.set_visible(false);
++
++    label
++}
++
++fn make_warning_label(text: &str) -> gtk::Label {
++    let label = gtk::Label::new(Some(text));
++
++    label.set_wrap(true);
++    label.set_xalign(0.0);
++    label.set_hexpand(true);
++    label.add_css_class("warning");
++
++    label
++}
++
++fn set_row_message(row: &gtk::ListBoxRow, label: &gtk::Label, message: Option<&str>) {
++    match message {
++        Some(message) => {
++            label.set_text(message);
++            row.set_visible(true);
++        },
++        None => {
++            row.set_visible(false);
++        }
++    }
++}
+ 
+-                connect_clicked[sender, index] => move |_| {
+-                    sender.output(EnvironmentPageMsg::Remove(index.clone()))
+-                        .unwrap();
++fn validate_env_key(key: &str) -> Result<(), String> {
++    let key = key.trim();
++
++    if key.is_empty() {
++        return Err(tr!("env-error-empty-key"));
++    }
++
++    if key.contains('=') {
++        return Err(tr!("env-error-equal-sign"));
++    }
++
++    if key.chars().any(char::is_whitespace) {
++        return Err(tr!("env-error-space"));
++    }
++
++    Ok(())
++}
++
++fn parse_bulk_env(text: &str) -> Result<Vec<(String, String)>, String> {
++    let mut entries: Vec<(String, String)> = Vec::new();
++    let mut index_by_key: HashMap<String, usize> = HashMap::new();
++
++    for line in text.lines() {
++        let line = line.trim();
++
++        if line.is_empty() {
++            continue;
++        }
++
++        let Some((key, value)) = line.split_once('=') else {
++            return Err(tr!("env-bulk-edit-error"));
++        };
++
++        let key = key.trim();
++        let value = value.trim();
++
++        validate_env_key(key)?;
++
++        if let Some(&index) = index_by_key.get(key) {
++            entries[index].1 = value.to_string();
++        }
++        else {
++            let key = key.to_string();
++
++            index_by_key.insert(key.clone(), entries.len());
++            entries.push((key, value.to_string()));
++        }
++    }
++
++    Ok(entries)
++}
++
++fn unique_copy_key(variables: &[(String, String)], base: &str) -> String {
++    let first = format!("{base}_COPY");
++
++    if !variables.iter().any(|(key, _)| key == &first) {
++        return first;
++    }
++
++    let mut counter = 2;
++
++    loop {
++        let candidate = format!("{base}_COPY{counter}");
++
++        if !variables.iter().any(|(key, _)| key == &candidate) {
++            return candidate;
++        }
++
++        counter += 1;
++    }
++}
++
++fn split_legacy_command(command: &str) -> Option<(String, String)> {
++    let command = command.trim();
++
++    if command.is_empty() || command.chars().any(|c| matches!(
++        c,
++        '%' | '|' | '&' | ';' | '<' | '>' | '(' | ')' | '$' | '`' | '*' | '?' | '[' | ']' | '~' | '\n' | '\r'
++    )) {
++        return None;
++    }
++
++    let mut exe = String::new();
++    let mut quote = None;
++    let mut escaped = false;
++    let mut started = false;
++    let mut end_index = None;
++
++    for (index, character) in command.char_indices() {
++        if escaped {
++            exe.push(character);
++            escaped = false;
++            started = true;
++            continue;
++        }
++
++        match quote {
++            Some('\'') => {
++                if character == '\'' {
++                    quote = None;
++                }
++                else {
++                    exe.push(character);
++                }
++                started = true;
++            },
++            Some('"') => {
++                match character {
++                    '"' => quote = None,
++                    '\\' => escaped = true,
++                    _ => exe.push(character)
++                }
++                started = true;
++            },
++            _ => {
++                if character.is_whitespace() {
++                    if started {
++                        end_index = Some(index);
++                        break;
++                    }
++                    continue;
++                }
++
++                match character {
++                    '\'' | '"' => {
++                        quote = Some(character);
++                        started = true;
++                    },
++                    '\\' => {
++                        escaped = true;
++                        started = true;
++                    },
++                    _ => {
++                        exe.push(character);
++                        started = true;
++                    }
+                 }
+             }
+         }
+     }
+ 
+-    async fn init_model(
+-        init: Self::Init,
+-        _index: &DynamicIndex,
+-        _sender: AsyncFactorySender<Self>
+-    ) -> Self {
+-        Self {
+-            key: init.0,
+-            value: init.1
++    if quote.is_some() || escaped || exe.is_empty() {
++        return None;
++    }
++
++    let args = end_index
++        .map(|index| command[index..].trim().to_string())
++        .unwrap_or_default();
++
++    Some((exe, args))
++}
++
++fn has_env_assignment(args: &str) -> bool {
++    args.split_whitespace().any(|token| {
++        let Some((key, value)) = token.split_once('=') else {
++            return false;
++        };
++
++        if key.is_empty() || value.is_empty() {
++            return false;
+         }
++
++        let mut chars = key.chars();
++        let valid_start = chars
++            .next()
++            .map(|c| c.is_ascii_uppercase() || c == '_')
++            .unwrap_or(false);
++
++        valid_start
++            && chars.all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
++    })
++}
++
++fn launcher_args_error(args: &str) -> Option<String> {
++    if args.contains("%command") {
++        Some(tr!("game-arguments-error-command"))
++    }
++    else if has_env_assignment(args) {
++        Some(tr!("game-arguments-error-env"))
++    }
++    else {
++        None
+     }
+ }
+ 
++fn open_bulk_edit_dialog(
++    sender: AsyncComponentSender<EnvironmentPage>,
++    variables: Vec<(String, String)>
++) {
++    let dialog = adw::Dialog::new();
++
++    dialog.set_title(&tr!("env-bulk-edit"));
++    dialog.set_content_width(480);
++    dialog.set_content_height(380);
++
++    let toolbar = adw::ToolbarView::new();
++    let header = adw::HeaderBar::new();
++
++    header.set_title_widget(Some(&adw::WindowTitle::new(&tr!("env-bulk-edit"), "")));
++    toolbar.add_top_bar(&header);
++
++    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
++
++    content.set_margin_top(12);
++    content.set_margin_bottom(18);
++    content.set_margin_start(18);
++    content.set_margin_end(18);
++
++    let description = gtk::Label::new(Some(&tr!("env-bulk-edit-description")));
++
++    description.set_wrap(true);
++    description.set_xalign(0.0);
++    description.add_css_class("dim-label");
++
++    let scrolled = gtk::ScrolledWindow::new();
++
++    scrolled.set_min_content_height(220);
++    scrolled.set_hexpand(true);
++    scrolled.set_vexpand(true);
++    scrolled.set_has_frame(true);
++
++    let text_view = gtk::TextView::new();
++
++    text_view.set_monospace(true);
++    text_view.set_wrap_mode(gtk::WrapMode::WordChar);
++    text_view.set_top_margin(8);
++    text_view.set_bottom_margin(8);
++    text_view.set_left_margin(8);
++    text_view.set_right_margin(8);
++
++    let initial_text = variables
++        .iter()
++        .map(|(key, value)| format!("{key}={value}"))
++        .collect::<Vec<_>>()
++        .join("\n");
++
++    text_view.buffer().set_text(&initial_text);
++    scrolled.set_child(Some(&text_view));
++
++    let error_label = gtk::Label::new(None);
++
++    error_label.set_wrap(true);
++    error_label.set_xalign(0.0);
++    error_label.add_css_class("error");
++    error_label.set_visible(false);
++
++    let error_label_for_change = error_label.clone();
++
++    text_view.buffer().connect_changed(move |_| {
++        error_label_for_change.set_visible(false);
++    });
++
++    content.append(&description);
++    content.append(&scrolled);
++    content.append(&error_label);
++
++    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
++
++    footer.set_halign(gtk::Align::End);
++
++    let cancel_button = gtk::Button::with_label(&tr!("env-cancel"));
++    let save_button = gtk::Button::with_label(&tr!("save"));
++
++    save_button.add_css_class("suggested-action");
++
++    footer.append(&cancel_button);
++    footer.append(&save_button);
++    content.append(&footer);
++
++    toolbar.set_content(Some(&content));
++    dialog.set_child(Some(&toolbar));
++
++    let dialog_cancel = dialog.clone();
++
++    cancel_button.connect_clicked(move |_| {
++        let _ = dialog_cancel.close();
++    });
++
++    let dialog_save = dialog.clone();
++    let text_view_save = text_view.clone();
++    let error_save = error_label.clone();
++    let sender_save = sender.clone();
++
++    save_button.connect_clicked(move |_| {
++        let buffer = text_view_save.buffer();
++        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
++
++        match parse_bulk_env(text.as_str()) {
++            Ok(entries) => {
++                sender_save.input(EnvironmentPageMsg::ReplaceVariables(entries));
++
++                let _ = dialog_save.close();
++            },
++
++            Err(error) => {
++                error_save.set_text(&error);
++                error_save.set_visible(true);
++            }
++        }
++    });
++
++    let parent = preferences_window();
++
++    dialog.present(parent.as_ref());
++}
++
+ pub struct EnvironmentPage {
+-    variables: AsyncFactoryVecDeque<Variable>,
++    wrappers: Vec<WrapperEntry>,
++    variables: Vec<(String, String)>,
++
++    editing_wrapper: Option<usize>,
++    editing_variable: Option<usize>,
+ 
+-    name_entry: adw::EntryRow,
+-    value_entry: adw::EntryRow
++    wrappers_group: adw::PreferencesGroup,
++    variables_group: adw::PreferencesGroup,
++
++    wrapper_actions_group: gtk::SizeGroup,
++    wrapper_exe_group: gtk::SizeGroup,
++    env_key_group: gtk::SizeGroup,
++
++    wrappers_rows_added: Vec<gtk::ListBoxRow>,
++    variables_rows_added: Vec<gtk::ListBoxRow>,
++
++    wrapper_header_row: gtk::ListBoxRow,
++    wrapper_input_row: gtk::ListBoxRow,
++    wrapper_error_row: gtk::ListBoxRow,
++    wrapper_error_label: gtk::Label,
++    wrapper_warning_row: gtk::ListBoxRow,
++
++    wrapper_exe_entry: gtk::Entry,
++    wrapper_args_entry: gtk::Entry,
++    wrapper_add_button: gtk::Button,
++    wrapper_cancel_button: gtk::Button,
++
++    variable_add_title_row: gtk::ListBoxRow,
++    variable_input_row: gtk::ListBoxRow,
++    variable_error_row: gtk::ListBoxRow,
++    variable_error_label: gtk::Label,
++
++    variable_name_entry: gtk::Entry,
++    variable_value_entry: gtk::Entry,
++    variable_add_button: gtk::Button,
++    variable_clear_button: gtk::Button
+ }
+ 
+ #[derive(Debug, Clone)]
+ pub enum EnvironmentPageMsg {
+-    Add,
+-    Remove(DynamicIndex)
++    AddWrapper,
++    EditWrapper(usize),
++    RemoveWrapper(usize),
++    CancelWrapperEdit,
++    WrapperInputChanged,
++
++    AddVariable,
++    EditVariable(usize),
++    RemoveVariable(usize),
++    DuplicateVariable(usize),
++    SaveVariableEdit(usize, String, String),
++    CancelVariableEdit,
++    VariableInputChanged,
++    OpenBulkEdit,
++    RequestClearVariables,
++    ClearVariables,
++    ReplaceVariables(Vec<(String, String)>)
+ }
+ 
+ #[relm4::component(async, pub)]
+@@ -80,136 +545,988 @@ impl SimpleAsyncComponent for EnvironmentPage {
+                     }
+                 },
+ 
++                #[name = "preferences_page"]
+                 adw::PreferencesPage {
+                     set_title: &tr!("environment"),
+-                    set_icon_name: Some("document-properties-symbolic"),
++                    set_icon_name: Some("document-properties-symbolic")
++                }
++            }
++        }
++    }
++
++    async fn init(
++        _init: Self::Init,
++        _root: Self::Root,
++        sender: AsyncComponentSender<Self>
++    ) -> AsyncComponentParts<Self> {
++        tracing::info!("Initializing environment settings");
+ 
+-                    add = &adw::PreferencesGroup {
+-                        set_title: &tr!("game-command"),
+-                        set_description: Some(&tr!("game-command-description")),
++        let mut config = Config::get().unwrap_or_else(|_| CONFIG.clone());
+ 
+-                        adw::EntryRow {
+-                            set_title: "%command%",
+-                            set_text: CONFIG.game.command.as_ref().unwrap_or(&String::new()).trim(),
++        let mut wrappers = config
++            .game
++            .wrappers
++            .iter()
++            .map(|wrapper| WrapperEntry {
++                exe: wrapper.exe.trim().to_string(),
++                args: wrapper.args.trim().to_string()
++            })
++            .filter(|wrapper| !wrapper.exe.is_empty())
++            .collect::<Vec<_>>();
+ 
+-                            connect_changed => |entry| {
+-                                if let Ok(mut config) = Config::get() {
+-                                    let command = entry.text().trim().to_string();
++        // Migrate legacy simple game command prefixes (e.g. `gamemoderun`)
++        // to the wrapper table. Commands with placeholders or shell syntax
++        // stay untouched and are still honoured by the launch backend.
++        let mut migrated = false;
+ 
+-                                    config.game.command = if command.is_empty() {
+-                                        None
+-                                    } else {
+-                                        Some(command)
+-                                    };
++        if wrappers.is_empty() {
++            if let Some((exe, args)) = config
++                .game
++                .command
++                .as_deref()
++                .and_then(split_legacy_command)
++            {
++                wrappers.push(WrapperEntry { exe, args });
+ 
+-                                    Config::update(config);
+-                                }
+-                            }
+-                        }
+-                    },
++                config.game.command = None;
++                config.game.wrappers = wrappers
++                    .iter()
++                    .map(|wrapper| GameWrapper {
++                        exe: wrapper.exe.clone(),
++                        args: wrapper.args.clone()
++                    })
++                    .collect();
+ 
+-                    add = &adw::PreferencesGroup {
+-                        set_title: &tr!("new-variable"),
++                migrated = true;
++            }
++        }
+ 
+-                        #[wrap(Some)]
+-                        set_header_suffix = &gtk::Button {
+-                            add_css_class: "flat",
++        if migrated {
++            Config::update(config.clone());
++        }
+ 
+-                            set_valign: gtk::Align::Center,
++        let mut variables = config
++            .game
++            .environment
++            .iter()
++            .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
++            .collect::<Vec<_>>();
+ 
+-                            adw::ButtonContent {
+-                                set_icon_name: "list-add-symbolic",
+-                                set_label: &tr!("add")
+-                            },
++        variables.sort_by(|a, b| {
++            a.0.to_lowercase()
++                .cmp(&b.0.to_lowercase())
++                .then_with(|| a.0.cmp(&b.0))
++        });
+ 
+-                            connect_clicked => EnvironmentPageMsg::Add
+-                        },
++        // Game arguments section
+ 
+-                        #[local_ref]
+-                        name_entry -> adw::EntryRow {
+-                            set_title: &tr!("name")
+-                        },
++        let arguments_group = adw::PreferencesGroup::new();
+ 
+-                        #[local_ref]
+-                        value_entry -> adw::EntryRow {
+-                            set_title: &tr!("value")
+-                        }
+-                    },
++        arguments_group.set_title(&tr!("game-arguments"));
++
++        let arguments_info_button = make_icon_button(
++            "dialog-information-symbolic",
++            &tr!("game-arguments-help")
++        );
++        let arguments_help_title = tr!("game-arguments");
++        let arguments_help_text = tr!("game-arguments-help");
++
++        arguments_info_button.connect_clicked(move |_| {
++            show_info_dialog(&arguments_help_title, &arguments_help_text);
++        });
++
++        arguments_group.set_header_suffix(Some(&arguments_info_button));
++
++        let arguments_entry = make_entry(&tr!("game-arguments-placeholder"), None);
++
++        arguments_entry.set_text(config.game.launcher_args.trim());
++
++        let arguments_box = make_row_box();
++
++        arguments_box.append(&arguments_entry);
++
++        let arguments_row = make_row(&arguments_box);
++
++        let arguments_error_label = make_message_label();
++        let arguments_error_box = make_row_box();
++
++        arguments_error_box.append(&arguments_error_label);
++
++        let arguments_error_row = make_row(&arguments_error_box);
++
++        arguments_error_row.set_visible(false);
++
++        let initial_arguments_error = launcher_args_error(config.game.launcher_args.as_str());
++
++        set_row_message(
++            &arguments_error_row,
++            &arguments_error_label,
++            initial_arguments_error.as_deref()
++        );
++
++        let arguments_error_row_for_entry = arguments_error_row.clone();
++        let arguments_error_label_for_entry = arguments_error_label.clone();
++
++        arguments_entry.connect_changed(move |entry| {
++            let value = entry.text().to_string();
++
++            if let Ok(mut config) = Config::get() {
++                config.game.launcher_args = value.trim().to_string();
++
++                Config::update(config);
++            }
++
++            let error = launcher_args_error(&value);
++
++            set_row_message(
++                &arguments_error_row_for_entry,
++                &arguments_error_label_for_entry,
++                error.as_deref()
++            );
++        });
++
++        arguments_group.add(&arguments_row);
++        arguments_group.add(&arguments_error_row);
++
++        // Wrapper section
++
++        let wrappers_group = adw::PreferencesGroup::new();
++
++        wrappers_group.set_title(&tr!("wrapper-command"));
++
++        let wrappers_info_button = make_icon_button(
++            "dialog-information-symbolic",
++            &tr!("wrapper-info")
++        );
++        let wrappers_help_title = tr!("wrapper-command");
++        let wrappers_help_text = format!(
++            "{}\n\n{}",
++            tr!("wrapper-info"),
++            tr!("wrapper-warning")
++        );
++
++        wrappers_info_button.connect_clicked(move |_| {
++            show_info_dialog(&wrappers_help_title, &wrappers_help_text);
++        });
++
++        wrappers_group.set_header_suffix(Some(&wrappers_info_button));
++
++        let wrapper_exe_entry = make_entry(&tr!("wrapper-new-placeholder"), Some(WRAPPER_NAME_WIDTH));
++        let wrapper_args_entry = make_entry(&tr!("wrapper-arguments-placeholder"), None);
++        let wrapper_add_button = make_icon_button("list-add-symbolic", &tr!("add"));
++        let wrapper_cancel_button = make_icon_button("window-close-symbolic", &tr!("env-cancel"));
++
++        wrapper_cancel_button.set_visible(false);
++
++        let sender_wrapper_input = sender.clone();
++        let sender_wrapper_args_input = sender.clone();
++
++        wrapper_exe_entry.connect_changed(move |_| {
++            sender_wrapper_input.input(EnvironmentPageMsg::WrapperInputChanged);
++        });
++
++        wrapper_args_entry.connect_changed(move |_| {
++            sender_wrapper_args_input.input(EnvironmentPageMsg::WrapperInputChanged);
++        });
++
++        let sender_add_wrapper = sender.clone();
++
++        wrapper_add_button.connect_clicked(move |_| {
++            sender_add_wrapper.input(EnvironmentPageMsg::AddWrapper);
++        });
++
++        let sender_cancel_wrapper = sender.clone();
++
++        wrapper_cancel_button.connect_clicked(move |_| {
++            sender_cancel_wrapper.input(EnvironmentPageMsg::CancelWrapperEdit);
++        });
++
++        let wrapper_header_box = make_row_box();
++        let wrapper_column_label = make_cell_label(
++            &tr!("wrapper-column"),
++            Some(WRAPPER_NAME_WIDTH),
++            true
++        );
++        let arguments_column_label = make_cell_label(
++            &tr!("arguments-column"),
++            None,
++            true
++        );
++        let wrapper_header_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
++        let wrapper_actions_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
++        let wrapper_exe_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
++
++        wrapper_column_label.add_css_class("caption");
++        arguments_column_label.add_css_class("caption");
++
++        wrapper_actions_group.add_widget(&wrapper_header_spacer);
++        wrapper_exe_group.add_widget(&wrapper_column_label);
++        wrapper_exe_group.add_widget(&wrapper_exe_entry);
++
++        wrapper_header_box.append(&wrapper_column_label);
++        wrapper_header_box.append(&arguments_column_label);
++        wrapper_header_box.append(&wrapper_header_spacer);
++
++        let wrapper_header_row = make_row(&wrapper_header_box);
++
++        let wrapper_input_box = make_row_box();
++
++        wrapper_input_box.append(&wrapper_exe_entry);
++        wrapper_input_box.append(&wrapper_args_entry);
++        wrapper_input_box.append(&wrapper_cancel_button);
++        wrapper_input_box.append(&wrapper_add_button);
++
++        let wrapper_input_row = make_row(&wrapper_input_box);
+ 
+-                    #[local_ref]
+-                    add = variables -> adw::PreferencesGroup {}
++        let wrapper_error_label = make_message_label();
++        let wrapper_error_box = make_row_box();
++
++        wrapper_error_box.append(&wrapper_error_label);
++
++        let wrapper_error_row = make_row(&wrapper_error_box);
++
++        wrapper_error_row.set_visible(false);
++
++        let wrapper_warning_label = make_warning_label(&tr!("wrapper-warning"));
++        let wrapper_warning_box = make_row_box();
++
++        wrapper_warning_box.append(&wrapper_warning_label);
++
++        let wrapper_warning_row = make_row(&wrapper_warning_box);
++
++        wrapper_warning_row.set_visible(false);
++
++        // Environment variables section
++
++        let variables_help_title = tr!("env-variables");
++        let variables_help_text = format!(
++            "{}\n{}",
++            tr!("env-variables-description"),
++            tr!("env-variables-example")
++        );
++
++        let variables_group = adw::PreferencesGroup::new();
++
++        variables_group.set_title(&tr!("env-variables"));
++
++        let variables_actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
++
++        variables_actions.set_valign(gtk::Align::Center);
++
++        let variables_info_button = make_icon_button(
++            "dialog-information-symbolic",
++            &tr!("env-variables-description")
++        );
++
++        variables_info_button.connect_clicked(move |_| {
++            show_info_dialog(&variables_help_title, &variables_help_text);
++        });
++
++        let variables_bulk_button = make_icon_button(
++            "view-list-symbolic",
++            &tr!("env-bulk-edit")
++        );
++        let sender_bulk_edit = sender.clone();
++
++        variables_bulk_button.connect_clicked(move |_| {
++            sender_bulk_edit.input(EnvironmentPageMsg::OpenBulkEdit);
++        });
++
++        let variable_clear_button = make_icon_button(
++            "edit-clear-all-symbolic",
++            &tr!("env-clear-all")
++        );
++        let sender_clear_request = sender.clone();
++
++        variable_clear_button.connect_clicked(move |_| {
++            sender_clear_request.input(EnvironmentPageMsg::RequestClearVariables);
++        });
++
++        variables_actions.append(&variables_info_button);
++        variables_actions.append(&variables_bulk_button);
++        variables_actions.append(&variable_clear_button);
++
++        variables_group.set_header_suffix(Some(&variables_actions));
++
++        let variable_add_title_label = gtk::Label::new(Some(&tr!("env-add-new")));
++
++        variable_add_title_label.set_xalign(0.0);
++        variable_add_title_label.set_hexpand(true);
++        variable_add_title_label.add_css_class("caption");
++        variable_add_title_label.add_css_class("dim-label");
++
++        let variable_add_title_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
++
++        variable_add_title_box.set_margin_top(12);
++        variable_add_title_box.set_margin_bottom(2);
++        variable_add_title_box.set_margin_start(12);
++        variable_add_title_box.set_margin_end(12);
++        variable_add_title_box.append(&variable_add_title_label);
++
++        let variable_add_title_row = make_row(&variable_add_title_box);
++
++        let variable_name_entry = make_entry(&tr!("env-name-placeholder"), Some(ENV_NAME_WIDTH));
++        let variable_value_entry = make_entry(&tr!("env-value-placeholder"), None);
++        let variable_add_button = make_icon_button("list-add-symbolic", &tr!("add"));
++        let env_key_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
++
++        env_key_group.add_widget(&variable_name_entry);
++
++        let variable_name_entry_for_value = variable_value_entry.clone();
++        let sender_variable_name_input = sender.clone();
++
++        variable_name_entry.connect_changed(move |entry| {
++            let text = entry.text().to_string();
++
++            if text.contains('=') && variable_name_entry_for_value.text().is_empty() {
++                if let Some((key, value)) = text.split_once('=') {
++                    entry.set_text(key);
++                    variable_name_entry_for_value.set_text(value);
+                 }
+             }
+-        }
+-    }
+ 
+-    async fn init(
+-        _init: Self::Init,
+-        root: Self::Root,
+-        sender: AsyncComponentSender<Self>
+-    ) -> AsyncComponentParts<Self> {
+-        tracing::info!("Initializing environment settings");
++            sender_variable_name_input.input(EnvironmentPageMsg::VariableInputChanged);
++        });
++
++        let sender_variable_value_input = sender.clone();
++
++        variable_value_entry.connect_changed(move |_| {
++            sender_variable_value_input.input(EnvironmentPageMsg::VariableInputChanged);
++        });
++
++        let sender_add_variable = sender.clone();
++
++        variable_add_button.connect_clicked(move |_| {
++            sender_add_variable.input(EnvironmentPageMsg::AddVariable);
++        });
++
++        variable_add_button.set_sensitive(false);
++
++        let variable_input_box = make_row_box();
++        let equals_label = make_equals_label();
++
++        variable_input_box.append(&variable_name_entry);
++        variable_input_box.append(&equals_label);
++        variable_input_box.append(&variable_value_entry);
++        variable_input_box.append(&variable_add_button);
++
++        let variable_input_row = make_row(&variable_input_box);
++
++        let variable_error_label = make_message_label();
++        let variable_error_box = make_row_box();
++
++        variable_error_box.append(&variable_error_label);
++
++        let variable_error_row = make_row(&variable_error_box);
++
++        variable_error_row.set_visible(false);
+ 
+         let mut model = Self {
+-            variables: AsyncFactoryVecDeque::builder()
+-                .launch_default()
+-                .forward(sender.input_sender(), std::convert::identity),
++            wrappers,
++            variables,
+ 
+-            name_entry: adw::EntryRow::new(),
+-            value_entry: adw::EntryRow::new()
+-        };
++            editing_wrapper: None,
++            editing_variable: None,
+ 
+-        for (name, value) in &CONFIG.game.environment {
+-            model
+-                .variables
+-                .guard()
+-                .push_back((name.trim().to_string(), value.trim().to_string()));
+-        }
++            wrappers_group,
++            variables_group,
++
++            wrapper_actions_group,
++            wrapper_exe_group,
++            env_key_group,
++
++            wrappers_rows_added: Vec::new(),
++            variables_rows_added: Vec::new(),
++
++            wrapper_header_row,
++            wrapper_input_row,
++            wrapper_error_row,
++            wrapper_error_label,
++            wrapper_warning_row,
+ 
+-        let variables = model.variables.widget();
++            wrapper_exe_entry,
++            wrapper_args_entry,
++            wrapper_add_button,
++            wrapper_cancel_button,
+ 
+-        let name_entry = &model.name_entry;
+-        let value_entry = &model.value_entry;
++            variable_add_title_row,
++            variable_input_row,
++            variable_error_row,
++            variable_error_label,
++
++            variable_name_entry,
++            variable_value_entry,
++            variable_add_button,
++            variable_clear_button
++        };
+ 
+         let widgets = view_output!();
+ 
++        model.rebuild_wrappers(&sender);
++        model.rebuild_variables(&sender);
++
++        widgets.preferences_page.add(&model.wrappers_group);
++        widgets.preferences_page.add(&model.variables_group);
++        widgets.preferences_page.add(&arguments_group);
++
+         AsyncComponentParts {
+             model,
+             widgets
+         }
+     }
+ 
+-    async fn update(&mut self, msg: Self::Input, _sender: AsyncComponentSender<Self>) {
++    async fn update(&mut self, msg: Self::Input, sender: AsyncComponentSender<Self>) {
+         match msg {
+-            EnvironmentPageMsg::Add => {
+-                let name = self.name_entry.text().trim().to_string();
+-                let value = self.value_entry.text().trim().to_string();
++            EnvironmentPageMsg::AddWrapper => {
++                let exe = self.wrapper_exe_entry.text().trim().to_string();
++                let args = self.wrapper_args_entry.text().trim().to_string();
++
++                if exe.is_empty() {
++                    set_row_message(
++                        &self.wrapper_error_row,
++                        &self.wrapper_error_label,
++                        Some(&tr!("wrapper-empty-error"))
++                    );
++
++                    return;
++                }
++
++                if let Some(index) = self.editing_wrapper {
++                    if index < self.wrappers.len() {
++                        self.wrappers[index] = WrapperEntry { exe, args };
++                    }
++                }
++                else if let Some(wrapper) = self
++                    .wrappers
++                    .iter_mut()
++                    .find(|wrapper| wrapper.exe == exe)
++                {
++                    wrapper.args = args;
++                }
++                else {
++                    self.wrappers.push(WrapperEntry { exe, args });
++                }
++
++                self.save_wrappers();
++
++                self.editing_wrapper = None;
++                self.reset_wrapper_inputs();
++                self.update_wrapper_edit_controls();
++                set_row_message(&self.wrapper_error_row, &self.wrapper_error_label, None);
++
++                self.rebuild_wrappers(&sender);
++            },
++
++            EnvironmentPageMsg::EditWrapper(index) => {
++                if let Some(wrapper) = self.wrappers.get(index).cloned() {
++                    self.editing_wrapper = Some(index);
++
++                    self.wrapper_exe_entry.set_text(&wrapper.exe);
++                    self.wrapper_args_entry.set_text(&wrapper.args);
++
++                    self.update_wrapper_edit_controls();
++                    set_row_message(&self.wrapper_error_row, &self.wrapper_error_label, None);
++
++                    self.wrapper_warning_row
++                        .set_visible(!wrapper.args.trim().is_empty());
++
++                    self.wrapper_exe_entry.grab_focus();
++                }
++            },
++
++            EnvironmentPageMsg::RemoveWrapper(index) => {
++                if index >= self.wrappers.len() {
++                    return;
++                }
++
++                match self.editing_wrapper {
++                    Some(current) if current == index => {
++                        self.editing_wrapper = None;
++                        self.reset_wrapper_inputs();
++                        self.update_wrapper_edit_controls();
++                    },
++                    Some(current) if current > index => {
++                        self.editing_wrapper = Some(current - 1);
++                    },
++                    _ => {}
++                }
++
++                self.wrappers.remove(index);
++                self.save_wrappers();
++                set_row_message(&self.wrapper_error_row, &self.wrapper_error_label, None);
++
++                self.rebuild_wrappers(&sender);
++            },
++
++            EnvironmentPageMsg::CancelWrapperEdit => {
++                self.editing_wrapper = None;
++
++                self.reset_wrapper_inputs();
++                self.update_wrapper_edit_controls();
++                set_row_message(&self.wrapper_error_row, &self.wrapper_error_label, None);
++            },
++
++            EnvironmentPageMsg::WrapperInputChanged => {
++                self.wrapper_warning_row
++                    .set_visible(!self.wrapper_args_entry.text().trim().is_empty());
++
++                set_row_message(&self.wrapper_error_row, &self.wrapper_error_label, None);
++            },
++
++            EnvironmentPageMsg::AddVariable => {
++                let key = self.variable_name_entry.text().trim().to_string();
++                let value = self.variable_value_entry.text().trim().to_string();
++
++                if let Err(error) = validate_env_key(&key) {
++                    set_row_message(
++                        &self.variable_error_row,
++                        &self.variable_error_label,
++                        Some(&error)
++                    );
++
++                    return;
++                }
++
++                if self.variables.iter().any(|(name, _)| name == &key) {
++                    set_row_message(
++                        &self.variable_error_row,
++                        &self.variable_error_label,
++                        Some(&tr!("env-error-duplicate"))
++                    );
++
++                    return;
++                }
++
++                self.variables.push((key, value));
++                self.save_variables();
++
++                self.variable_name_entry.set_text("");
++                self.variable_value_entry.set_text("");
++                self.variable_add_button.set_sensitive(false);
++
++                set_row_message(&self.variable_error_row, &self.variable_error_label, None);
++
++                self.rebuild_variables(&sender);
++            },
++
++            EnvironmentPageMsg::EditVariable(index) => {
++                if index < self.variables.len() {
++                    self.editing_variable = Some(index);
++
++                    set_row_message(&self.variable_error_row, &self.variable_error_label, None);
++
++                    self.rebuild_variables(&sender);
++                }
++            },
++
++            EnvironmentPageMsg::RemoveVariable(index) => {
++                if index >= self.variables.len() {
++                    return;
++                }
++
++                match self.editing_variable {
++                    Some(current) if current == index => {
++                        self.editing_variable = None;
++                    },
++                    Some(current) if current > index => {
++                        self.editing_variable = Some(current - 1);
++                    },
++                    _ => {}
++                }
++
++                self.variables.remove(index);
++                self.save_variables();
++
++                set_row_message(&self.variable_error_row, &self.variable_error_label, None);
++
++                self.rebuild_variables(&sender);
++            },
++
++            EnvironmentPageMsg::DuplicateVariable(index) => {
++                let Some((key, value)) = self.variables.get(index).cloned() else {
++                    return;
++                };
++
++                let copy_key = unique_copy_key(&self.variables, &key);
++
++                self.variables.push((copy_key, value));
++                self.save_variables();
+ 
+-                if !name.is_empty() && !value.is_empty() {
+-                    if let Ok(mut config) = Config::get() {
+-                        self.name_entry.set_text("");
+-                        self.value_entry.set_text("");
++                set_row_message(&self.variable_error_row, &self.variable_error_label, None);
+ 
+-                        config.game.environment.insert(name.clone(), value.clone());
++                self.rebuild_variables(&sender);
++            },
+ 
+-                        Config::update(config);
++            EnvironmentPageMsg::SaveVariableEdit(index, key, value) => {
++                let key = key.trim().to_string();
++                let value = value.trim().to_string();
+ 
+-                        self.variables.guard().push_back((name, value));
++                if let Err(error) = validate_env_key(&key) {
++                    set_row_message(
++                        &self.variable_error_row,
++                        &self.variable_error_label,
++                        Some(&error)
++                    );
++
++                    return;
++                }
++
++                if self
++                    .variables
++                    .iter()
++                    .enumerate()
++                    .any(|(i, (name, _))| i != index && name == &key)
++                {
++                    set_row_message(
++                        &self.variable_error_row,
++                        &self.variable_error_label,
++                        Some(&tr!("env-error-duplicate"))
++                    );
++
++                    return;
++                }
++
++                if index >= self.variables.len() {
++                    return;
++                }
++
++                self.variables[index] = (key, value);
++                self.editing_variable = None;
++                self.save_variables();
++
++                set_row_message(&self.variable_error_row, &self.variable_error_label, None);
++
++                self.rebuild_variables(&sender);
++            },
++
++            EnvironmentPageMsg::CancelVariableEdit => {
++                self.editing_variable = None;
++
++                set_row_message(&self.variable_error_row, &self.variable_error_label, None);
++
++                self.rebuild_variables(&sender);
++            },
++
++            EnvironmentPageMsg::VariableInputChanged => {
++                let key = self.variable_name_entry.text().trim().to_string();
++                let value = self.variable_value_entry.text().trim().to_string();
++
++                self.variable_add_button.set_sensitive(!key.is_empty());
++
++                if key.is_empty() && value.is_empty() {
++                    set_row_message(&self.variable_error_row, &self.variable_error_label, None);
++                }
++                else {
++                    match validate_env_key(&key) {
++                        Ok(()) => {
++                            set_row_message(
++                                &self.variable_error_row,
++                                &self.variable_error_label,
++                                None
++                            );
++                        },
++                        Err(error) => {
++                            set_row_message(
++                                &self.variable_error_row,
++                                &self.variable_error_label,
++                                Some(&error)
++                            );
++                        }
+                     }
+                 }
++            },
++
++            EnvironmentPageMsg::OpenBulkEdit => {
++                open_bulk_edit_dialog(sender.clone(), self.variables.clone());
++            },
++
++            EnvironmentPageMsg::RequestClearVariables => {
++                let dialog = adw::AlertDialog::new(
++                    Some(&tr!("env-warning")),
++                    Some(&tr!("env-clear-all-confirm"))
++                );
++
++                dialog.add_response("cancel", &tr!("env-cancel"));
++                dialog.add_response("clear", &tr!("env-confirm"));
++                dialog.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
++                dialog.set_default_response(Some("cancel"));
++                dialog.set_close_response("cancel");
++
++                let sender_clear = sender.clone();
++
++                dialog.connect_response(None, move |_, response| {
++                    if response == "clear" {
++                        sender_clear.input(EnvironmentPageMsg::ClearVariables);
++                    }
++                });
++
++                let parent = preferences_window();
++
++                dialog.present(parent.as_ref());
++            },
++
++            EnvironmentPageMsg::ClearVariables => {
++                self.variables.clear();
++                self.editing_variable = None;
++                self.save_variables();
++
++                set_row_message(&self.variable_error_row, &self.variable_error_label, None);
++
++                self.rebuild_variables(&sender);
++            },
++
++            EnvironmentPageMsg::ReplaceVariables(variables) => {
++                self.variables = variables;
++                self.editing_variable = None;
++                self.save_variables();
++
++                set_row_message(&self.variable_error_row, &self.variable_error_label, None);
++
++                self.rebuild_variables(&sender);
+             }
++        }
++    }
++}
++
++impl EnvironmentPage {
++    fn save_wrappers(&self) {
++        if let Ok(mut config) = Config::get() {
++            config.game.wrappers = self
++                .wrappers
++                .iter()
++                .map(|wrapper| GameWrapper {
++                    exe: wrapper.exe.clone(),
++                    args: wrapper.args.clone()
++                })
++                .collect();
++
++            Config::update(config);
++        }
++    }
++
++    fn save_variables(&self) {
++        if let Ok(mut config) = Config::get() {
++            config.game.environment = self.variables.iter().cloned().collect();
++
++            Config::update(config);
++        }
++    }
++
++    fn reset_wrapper_inputs(&mut self) {
++        self.wrapper_exe_entry.set_text("");
++        self.wrapper_args_entry.set_text("");
++        self.wrapper_warning_row.set_visible(false);
++    }
++
++    fn update_wrapper_edit_controls(&self) {
++        let editing = self.editing_wrapper.is_some();
++
++        self.wrapper_cancel_button.set_visible(editing);
++
++        if editing {
++            self.wrapper_add_button.set_icon_name("emblem-ok-symbolic");
++            self.wrapper_add_button.set_tooltip_text(Some(&tr!("save")));
++        }
++        else {
++            self.wrapper_add_button.set_icon_name("list-add-symbolic");
++            self.wrapper_add_button.set_tooltip_text(Some(&tr!("add")));
++        }
++    }
++
++    fn rebuild_wrappers(&mut self, sender: &AsyncComponentSender<Self>) {
++        for row in self.wrappers_rows_added.drain(..) {
++            self.wrappers_group.remove(&row);
++        }
++
++        self.wrappers_group.add(&self.wrapper_header_row);
++        self.wrappers_rows_added
++            .push(self.wrapper_header_row.clone());
++
++        let wrappers = std::mem::take(&mut self.wrappers);
++
++        for (index, wrapper) in wrappers.iter().enumerate() {
++            let row_box = make_row_box();
+ 
+-            EnvironmentPageMsg::Remove(index) => {
+-                if let Ok(mut config) = Config::get() {
+-                    if let Some(var) = self.variables.guard().get(index.current_index()) {
+-                        config.game.environment.remove(&var.key);
++            let exe_label = make_cell_label(&wrapper.exe, Some(WRAPPER_NAME_WIDTH), false);
+ 
+-                        Config::update(config);
++            self.wrapper_exe_group.add_widget(&exe_label);
++
++            row_box.append(&exe_label);
++            row_box.append(&make_cell_label(&wrapper.args, None, true));
++
++            let actions = make_actions_box();
++
++            let edit_button = make_icon_button("document-edit-symbolic", &tr!("env-edit"));
++            let sender_edit = sender.clone();
++
++            edit_button.connect_clicked(move |_| {
++                sender_edit.input(EnvironmentPageMsg::EditWrapper(index));
++            });
++
++            let remove_button = make_icon_button("user-trash-symbolic", &tr!("env-remove"));
++            let sender_remove = sender.clone();
++
++            remove_button.connect_clicked(move |_| {
++                sender_remove.input(EnvironmentPageMsg::RemoveWrapper(index));
++            });
++
++            actions.append(&edit_button);
++            actions.append(&remove_button);
++            row_box.append(&actions);
++
++            self.wrapper_actions_group.add_widget(&actions);
++
++            let row = make_row(&row_box);
++
++            self.wrappers_group.add(&row);
++            self.wrappers_rows_added.push(row);
++        }
++
++        self.wrappers_group.add(&self.wrapper_input_row);
++        self.wrappers_rows_added
++            .push(self.wrapper_input_row.clone());
++
++        self.wrappers_group.add(&self.wrapper_error_row);
++        self.wrappers_rows_added
++            .push(self.wrapper_error_row.clone());
++
++        self.wrappers_group.add(&self.wrapper_warning_row);
++        self.wrappers_rows_added
++            .push(self.wrapper_warning_row.clone());
++
++        self.wrappers = wrappers;
++    }
++
++    fn rebuild_variables(&mut self, sender: &AsyncComponentSender<Self>) {
++        for row in self.variables_rows_added.drain(..) {
++            self.variables_group.remove(&row);
++        }
++
++        let variables = std::mem::take(&mut self.variables);
++
++        for (index, (key, value)) in variables.iter().enumerate() {
++            if self.editing_variable == Some(index) {
++                let key_entry = make_entry(&tr!("env-name-placeholder"), Some(ENV_NAME_WIDTH));
++                let value_entry = make_entry(&tr!("env-value-placeholder"), None);
++
++                self.env_key_group.add_widget(&key_entry);
++
++                key_entry.set_text(key);
++                value_entry.set_text(value);
++
++                let row_box = make_row_box();
++                let equals_label = make_equals_label();
++
++                row_box.append(&key_entry);
++                row_box.append(&equals_label);
++                row_box.append(&value_entry);
++
++                let actions = make_actions_box();
++
++                let save_button = make_icon_button("emblem-ok-symbolic", &tr!("save"));
++                let cancel_button = make_icon_button("window-close-symbolic", &tr!("env-cancel"));
++
++                let sender_save = sender.clone();
++                let key_entry_save = key_entry.clone();
++                let value_entry_save = value_entry.clone();
++
++                save_button.connect_clicked(move |_| {
++                    sender_save.input(EnvironmentPageMsg::SaveVariableEdit(
++                        index,
++                        key_entry_save.text().to_string(),
++                        value_entry_save.text().to_string()
++                    ));
++                });
++
++                let sender_cancel = sender.clone();
++
++                cancel_button.connect_clicked(move |_| {
++                    sender_cancel.input(EnvironmentPageMsg::CancelVariableEdit);
++                });
++
++                actions.append(&save_button);
++                actions.append(&cancel_button);
++                row_box.append(&actions);
++
++                let row = make_row(&row_box);
++
++                self.variables_group.add(&row);
++                self.variables_rows_added.push(row);
++
++                let focus_entry = key_entry.clone();
++
++                gtk::glib::timeout_add_local_once(
++                    std::time::Duration::from_millis(1),
++                    move || {
++                        focus_entry.grab_focus();
+                     }
++                );
+ 
+-                    self.variables.guard().remove(index.current_index());
+-                }
++                continue;
+             }
++
++            let row_box = make_row_box();
++
++            let key_label = make_cell_label(key, Some(ENV_NAME_WIDTH), false);
++
++            self.env_key_group.add_widget(&key_label);
++
++            row_box.append(&key_label);
++
++            let equals_label = make_equals_label();
++
++            row_box.append(&equals_label);
++            row_box.append(&make_cell_label(value, None, true));
++
++            let actions = make_actions_box();
++
++            let edit_button = make_icon_button("document-edit-symbolic", &tr!("env-edit"));
++            let sender_edit = sender.clone();
++
++            edit_button.connect_clicked(move |_| {
++                sender_edit.input(EnvironmentPageMsg::EditVariable(index));
++            });
++
++            let duplicate_button = make_icon_button("edit-copy-symbolic", &tr!("env-duplicate"));
++            let sender_duplicate = sender.clone();
++
++            duplicate_button.connect_clicked(move |_| {
++                sender_duplicate.input(EnvironmentPageMsg::DuplicateVariable(index));
++            });
++
++            let remove_button = make_icon_button("user-trash-symbolic", &tr!("env-remove"));
++            let sender_remove = sender.clone();
++
++            remove_button.connect_clicked(move |_| {
++                sender_remove.input(EnvironmentPageMsg::RemoveVariable(index));
++            });
++
++            actions.append(&edit_button);
++            actions.append(&duplicate_button);
++            actions.append(&remove_button);
++            row_box.append(&actions);
++
++            let row = make_row(&row_box);
++
++            self.variables_group.add(&row);
++            self.variables_rows_added.push(row);
+         }
++
++        self.variables_group.add(&self.variable_add_title_row);
++        self.variables_rows_added
++            .push(self.variable_add_title_row.clone());
++
++        self.variables_group.add(&self.variable_input_row);
++        self.variables_rows_added
++            .push(self.variable_input_row.clone());
++
++        self.variables_group.add(&self.variable_error_row);
++        self.variables_rows_added
++            .push(self.variable_error_row.clone());
++
++        self.variables = variables;
++
++        self.variable_clear_button
++            .set_sensitive(!self.variables.is_empty());
+     }
+ }
+diff --git a/src/ui/preferences/enhancements/mod.rs b/src/ui/preferences/enhancements/mod.rs
+index f60079d..acead45 100644
+--- a/src/ui/preferences/enhancements/mod.rs
++++ b/src/ui/preferences/enhancements/mod.rs
+@@ -490,6 +490,27 @@ impl SimpleAsyncComponent for EnhancementsApp {
+                                 if let Ok(mut config) = Config::get() {
+                                     config.game.enhancements.gamescope.enabled = switch.is_active();
+ 
++                                    Config::update(config);
++                                }
++                            }
++                        }
++                    }
++                },
++
++                adw::ActionRow {
++                    set_title: &tr!("no-sleep"),
++                    set_subtitle: &tr!("no-sleep-description"),
++
++                    add_suffix = &gtk::Switch {
++                        set_valign: gtk::Align::Center,
++
++                        set_active: CONFIG.game.enhancements.no_sleep,
++
++                        connect_state_notify => |switch| {
++                            if is_ready() {
++                                if let Ok(mut config) = Config::get() {
++                                    config.game.enhancements.no_sleep = switch.is_active();
++
+                                     Config::update(config);
+                                 }
+                             }

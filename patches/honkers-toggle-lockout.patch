@@ -1,0 +1,125 @@
+diff --git a/src/ui/preferences/enhancements/mod.rs b/src/ui/preferences/enhancements/mod.rs
+index acead45..bbfccfb 100644
+--- a/src/ui/preferences/enhancements/mod.rs
++++ b/src/ui/preferences/enhancements/mod.rs
+@@ -217,17 +217,21 @@ impl SimpleAsyncComponent for EnhancementsApp {
+                     set_title: &tr!("winewayland"),
+                     set_subtitle: &tr!("winewayland-description"),
+ 
+-                    set_sensitive: is_wayland_available(),
++                    set_sensitive: is_wayland_available() || CONFIG.game.wine.winewayland,
+ 
+                     add_suffix = &gtk::Switch {
+                         set_valign: gtk::Align::Center,
+ 
+                         set_active: CONFIG.game.wine.winewayland,
+ 
+-                        connect_state_notify => |switch| {
++                        connect_state_notify[winewayland_row] => move |switch| {
++                            let active = switch.is_active();
++
++                            winewayland_row.set_sensitive(is_wayland_available() || active);
++
+                             if is_ready() {
+                                 if let Ok(mut config) = Config::get() {
+-                                    config.game.wine.winewayland = switch.is_active();
++                                    config.game.wine.winewayland = active;
+ 
+                                     Config::update(config);
+                                 }
+@@ -442,21 +446,26 @@ impl SimpleAsyncComponent for EnhancementsApp {
+                     }
+                 },
+ 
++                #[name = "gamemode_row"]
+                 adw::ActionRow {
+                     set_title: &tr!("gamemode"),
+                     set_subtitle: &tr!("gamemode-description"),
+ 
+-                    set_sensitive: is_available("gamemoderun"),
++                    set_sensitive: is_available("gamemoderun") || CONFIG.game.enhancements.gamemode,
+ 
+                     add_suffix = &gtk::Switch {
+                         set_valign: gtk::Align::Center,
+ 
+                         set_active: CONFIG.game.enhancements.gamemode,
+ 
+-                        connect_state_notify => |switch| {
++                        connect_state_notify[gamemode_row] => move |switch| {
++                            let active = switch.is_active();
++
++                            gamemode_row.set_sensitive(is_available("gamemoderun") || active);
++
+                             if is_ready() {
+                                 if let Ok(mut config) = Config::get() {
+-                                    config.game.enhancements.gamemode = switch.is_active();
++                                    config.game.enhancements.gamemode = active;
+ 
+                                     Config::update(config);
+                                 }
+@@ -465,11 +474,12 @@ impl SimpleAsyncComponent for EnhancementsApp {
+                     }
+                 },
+ 
++                #[name = "gamescope_row"]
+                 adw::ActionRow {
+                     set_title: &tr!("gamescope"),
+                     set_subtitle: &tr!("gamescope-description"),
+ 
+-                    set_sensitive: is_available("gamescope"),
++                    set_sensitive: is_available("gamescope") || CONFIG.game.enhancements.gamescope.enabled,
+ 
+                     add_suffix = &gtk::Button {
+                         set_icon_name: "emblem-system-symbolic",
+@@ -485,10 +495,14 @@ impl SimpleAsyncComponent for EnhancementsApp {
+ 
+                         set_active: CONFIG.game.enhancements.gamescope.enabled,
+ 
+-                        connect_state_notify => |switch| {
++                        connect_state_notify[gamescope_row] => move |switch| {
++                            let active = switch.is_active();
++
++                            gamescope_row.set_sensitive(is_available("gamescope") || active);
++
+                             if is_ready() {
+                                 if let Ok(mut config) = Config::get() {
+-                                    config.game.enhancements.gamescope.enabled = switch.is_active();
++                                    config.game.enhancements.gamescope.enabled = active;
+ 
+                                     Config::update(config);
+                                 }
+diff --git a/src/ui/preferences/enhancements/sandbox.rs b/src/ui/preferences/enhancements/sandbox.rs
+index 69bb9ca..66b26b3 100644
+--- a/src/ui/preferences/enhancements/sandbox.rs
++++ b/src/ui/preferences/enhancements/sandbox.rs
+@@ -106,11 +106,12 @@ impl SimpleAsyncComponent for SandboxPage {
+                     }
+                 },
+ 
++                #[name = "sandbox_preferences"]
+                 adw::PreferencesPage {
+                     set_title: &tr!("sandbox"),
+                     set_icon_name: Some("folder-symbolic"),
+ 
+-                    set_sensitive: is_available("bwrap"),
++                    set_sensitive: is_available("bwrap") || CONFIG.sandbox.enabled,
+ 
+                     add = &adw::PreferencesGroup {
+                         set_title: &tr!("sandbox"),
+@@ -125,10 +126,14 @@ impl SimpleAsyncComponent for SandboxPage {
+ 
+                                 set_active: CONFIG.sandbox.enabled,
+ 
+-                                connect_state_notify => |switch| {
++                                connect_state_notify[sandbox_preferences] => move |switch| {
++                                    let active = switch.is_active();
++
++                                    sandbox_preferences.set_sensitive(is_available("bwrap") || active);
++
+                                     if is_ready() {
+                                         if let Ok(mut config) = Config::get() {
+-                                            config.sandbox.enabled = switch.is_active();
++                                            config.sandbox.enabled = active;
+ 
+                                             Config::update(config);
+                                         }

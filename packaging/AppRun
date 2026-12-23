@@ -1,0 +1,60 @@
+#!/bin/sh
+HERE="$(dirname "$(readlink -f "$0")")"
+
+# Bundled GStreamer plugins (Matroska/MP4 demuxers, VP9/Opus/H.264 codecs, etc.)
+if [ -d "$HERE/usr/lib/gstreamer-1.0" ]; then
+    export GST_PLUGIN_PATH_1_0="$HERE/usr/lib/gstreamer-1.0${GST_PLUGIN_PATH_1_0:+:$GST_PLUGIN_PATH_1_0}"
+fi
+
+# Bundled GStreamer command line tool used to cache the H.264 background video
+if [ -x "$HERE/usr/bin/gst-launch-1.0" ]; then
+    export PATH="$HERE/usr/bin:$PATH"
+fi
+
+# Merge the bundled WebP gdk-pixbuf loader with the system loader cache.
+WEBP_CACHE="$HERE/usr/lib/gdk-pixbuf-2.0/2.10.0/webp-loaders.cache"
+if [ -f "$WEBP_CACHE" ]; then
+    if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] && [ -w "$XDG_RUNTIME_DIR" ]; then
+        CACHE_DIR="$XDG_RUNTIME_DIR/honkers-railway-launcher"
+    else
+        CACHE_DIR="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/honkers-railway-launcher"
+    fi
+
+    # Different AppImage instances are mounted under different paths, so keep
+    # each mount's merged cache separate.
+    CACHE_KEY=$(printf '%s' "$HERE" | cksum | awk '{print $1}')
+    if [ -n "$CACHE_KEY" ]; then
+        MERGED_CACHE="$CACHE_DIR/gdk-pixbuf-loaders-$CACHE_KEY.cache"
+        TMP_CACHE="$MERGED_CACHE.tmp.$$"
+        HERE_SED=$(printf '%s' "$HERE" | sed 's/[\\&|]/\\&/g')
+
+        write_cache() {
+            sed "s|@APPDIR@|$HERE_SED|g" "$WEBP_CACHE" || return 1
+            for syscache in \
+                /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache \
+                /usr/lib64/gdk-pixbuf-2.0/2.10.0/loaders.cache \
+                /usr/lib/*/gdk-pixbuf-2.0/2.10.0/loaders.cache; do
+                if [ -f "$syscache" ]; then
+                    cat "$syscache" || return 1
+                    return 0
+                fi
+            done
+            return 0
+        }
+
+        if mkdir -p "$CACHE_DIR" &&
+            rm -f "$TMP_CACHE" &&
+            write_cache > "$TMP_CACHE" &&
+            mv -f "$TMP_CACHE" "$MERGED_CACHE"; then
+            export GDK_PIXBUF_MODULE_FILE="$MERGED_CACHE"
+        else
+            rm -f "$TMP_CACHE"
+        fi
+    fi
+fi
+
+if [ -d "$HERE/usr/lib" ]; then
+    export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
+exec "$HERE/usr/bin/honkers-railway-launcher" "$@"

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=The Honkers Railway Launcher
+Comment=Launcher for Honkai: Star Rail with DownloadBlacklist-aware repair
+Icon=moe.launcher.the-honkers-railway-launcher
+Exec=AppRun
+Type=Application
+Categories=Game;
+Terminal=false
+Keywords=thrl;honkai;star;rail;
+X-AppImage-Version=1.15.3

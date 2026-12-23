@@ -1,0 +1,521 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index dd404fa..297fa6a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -18,6 +18,7 @@ features = ["all"]
+ [dependencies]
+ anyhow = { version = "1.0", features = ["backtrace"] }
+ tracing = "0.1"
++shlex = "1.3"
+ 
+ serde = { version = "1.0", features = ["derive"], optional = true }
+ serde_json = { version = "1.0", optional = true }
+diff --git a/src/games/star_rail/config/schema/game/enhancements.rs b/src/games/star_rail/config/schema/game/enhancements.rs
+index 06a619d..a8f36e5 100644
+--- a/src/games/star_rail/config/schema/game/enhancements.rs
++++ b/src/games/star_rail/config/schema/game/enhancements.rs
+@@ -8,7 +8,9 @@ pub struct Enhancements {
+     pub fsr: Fsr,
+     pub gamemode: bool,
+     pub hud: HUD,
+-    pub gamescope: Gamescope
++    pub gamescope: Gamescope,
++    #[serde(default)]
++    pub no_sleep: bool
+ }
+ 
+ impl From<&JsonValue> for Enhancements {
+@@ -30,7 +32,11 @@ impl From<&JsonValue> for Enhancements {
+ 
+             gamescope: value.get("gamescope")
+                 .map(Gamescope::from)
+-                .unwrap_or(default.gamescope)
++                .unwrap_or(default.gamescope),
++
++            no_sleep: value.get("no_sleep")
++                .and_then(JsonValue::as_bool)
++                .unwrap_or(default.no_sleep)
+         }
+     }
+ }
+diff --git a/src/games/star_rail/config/schema/game/mod.rs b/src/games/star_rail/config/schema/game/mod.rs
+index 4385227..21d8819 100644
+--- a/src/games/star_rail/config/schema/game/mod.rs
++++ b/src/games/star_rail/config/schema/game/mod.rs
+@@ -16,6 +16,7 @@ pub mod paths;
+ pub mod prelude {
+     pub use super::Wine;
+     pub use super::Dxvk;
++    pub use super::Wrapper;
+ 
+     pub use super::enhancements::Enhancements;
+     pub use super::paths::Paths;
+@@ -23,6 +24,15 @@ pub mod prelude {
+ 
+ use prelude::*;
+ 
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
++pub struct Wrapper {
++    #[serde(default)]
++    pub exe: String,
++
++    #[serde(default)]
++    pub args: String
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ pub struct Game {
+     pub path: Paths,
+@@ -31,7 +41,11 @@ pub struct Game {
+     pub dxvk: Dxvk,
+     pub enhancements: Enhancements,
+     pub environment: HashMap<String, String>,
+-    pub command: Option<String>
++    pub command: Option<String>,
++    #[serde(default)]
++    pub wrappers: Vec<Wrapper>,
++    #[serde(default)]
++    pub launcher_args: String
+ }
+ 
+ impl Default for Game {
+@@ -46,7 +60,9 @@ impl Default for Game {
+             dxvk: Dxvk::default(),
+             enhancements: Enhancements::default(),
+             environment: HashMap::new(),
+-            command: None
++            command: None,
++            wrappers: Vec::new(),
++            launcher_args: String::new()
+         }
+     }
+ }
+@@ -120,7 +136,43 @@ impl From<&JsonValue> for Game {
+                     }
+                 },
+                 None => default.command
+-            }
++            },
++
++            wrappers: match value.get("wrappers") {
++                Some(value) => match value.as_array() {
++                    Some(values) => values
++                        .iter()
++                        .filter_map(|value| {
++                            let exe = value.get("exe")
++                                .and_then(JsonValue::as_str)
++                                .unwrap_or_default()
++                                .trim();
++
++                            if exe.is_empty() {
++                                return None;
++                            }
++
++                            Some(Wrapper {
++                                exe: exe.to_string(),
++
++                                args: value.get("args")
++                                    .and_then(JsonValue::as_str)
++                                    .unwrap_or_default()
++                                    .trim()
++                                    .to_string()
++                            })
++                        })
++                        .collect(),
++
++                    None => default.wrappers
++                },
++                None => default.wrappers
++            },
++
++            launcher_args: value.get("launcher_args")
++                .and_then(JsonValue::as_str)
++                .unwrap_or(&default.launcher_args)
++                .to_string()
+         }
+     }
+ }
+diff --git a/src/games/star_rail/game.rs b/src/games/star_rail/game.rs
+index 5fd9bc0..8eea10a 100644
+--- a/src/games/star_rail/game.rs
++++ b/src/games/star_rail/game.rs
+@@ -37,6 +37,85 @@ fn replace_keywords(command: impl ToString, folders: &Folders) -> String {
+         .replace("%patch%", folders.patch.to_str().unwrap())
+ }
+ 
++/// Split a shell-like argument string the same way Heroic does with shlex.
++fn split_shell_args(args: &str) -> Vec<String> {
++    shlex::split(args).unwrap_or_else(|| {
++        args.split_whitespace()
++            .map(String::from)
++            .collect()
++    })
++}
++
++/// Append a single argument, quoting it if needed so it survives `bash -c`.
++fn push_shell_arg(output: &mut String, arg: &str) {
++    if !arg.is_empty() && arg.chars().all(|c| {
++        c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-')
++    }) {
++        output.push_str(arg);
++        return;
++    }
++
++    output.push('\'');
++
++    for character in arg.chars() {
++        if character == '\'' {
++            output.push_str("'\\''");
++        }
++        else {
++            output.push(character);
++        }
++    }
++
++    output.push('\'');
++}
++
++/// Parse and re-quote a shell-like argument string for `bash -c`.
++fn join_shell_args(args: &str) -> String {
++    let args = split_shell_args(args);
++    let mut output = String::new();
++
++    for arg in &args {
++        if !output.is_empty() {
++            output.push(' ');
++        }
++
++        push_shell_arg(&mut output, arg);
++    }
++
++    output
++}
++
++/// Replace launcher placeholders in a single pass so placeholder-like text in
++/// inserted commands or arguments is kept literal.
++fn replace_placeholders(template: &str, replacements: &[(&str, &str)]) -> String {
++    let mut output = String::with_capacity(template.len());
++    let mut rest = template;
++
++    'outer: while let Some(index) = rest.find('%') {
++        output.push_str(&rest[..index]);
++
++        let tail = &rest[index..];
++
++        for (placeholder, value) in replacements {
++            if tail.starts_with(placeholder) {
++                output.push_str(value);
++
++                rest = &tail[placeholder.len()..];
++
++                continue 'outer;
++            }
++        }
++
++        output.push('%');
++
++        rest = &tail[1..];
++    }
++
++    output.push_str(rest);
++
++    output
++}
++
+ /// Try to run the game
+ ///
+ /// This function will freeze thread it was called from while the game is
+@@ -71,6 +150,22 @@ pub fn run() -> anyhow::Result<()> {
+         temp: config.launcher.temp.clone().unwrap_or(std::env::temp_dir())
+     };
+ 
++    let wine_binary = folders.wine.join(
++        wine.files.wine64.as_deref().unwrap_or(&wine.files.wine)
++    );
++
++    let wineserver = wine.files.wineserver.as_ref()
++        .map(|path| folders.wine.join(path))
++        .filter(|path| path.exists())
++        .or_else(|| {
++            let sibling = wine_binary.with_file_name("wineserver");
++            let default_path = folders.wine.join("bin/wineserver");
++
++            [sibling, default_path]
++                .into_iter()
++                .find(|path| path.exists())
++        });
++
+     // Check telemetry servers (skipped when the user opted out of
+     // automatic telemetry disabling)
+ 
+@@ -116,15 +211,32 @@ pub fn run() -> anyhow::Result<()> {
+     let run_command = features
+         .command
+         .map(|command| replace_keywords(command, &folders))
+-        .unwrap_or(format!(
+-            "'{}'",
+-            folders
+-                .wine
+-                .join(wine.files.wine64.unwrap_or(wine.files.wine))
+-                .to_string_lossy()
+-        ));
+-
+-    bash_command += &run_command;
++        .unwrap_or_else(|| {
++            let mut quoted = String::new();
++
++            push_shell_arg(&mut quoted, &wine_binary.to_string_lossy());
++
++            quoted
++        });
++
++    // jadeite launches StarRail.exe through explorer.exe and exits before the
++    // game does. Keep the direct child of wrappers (and gamemoderun/gamescope)
++    // alive until wineserver terminates, otherwise tools like game-performance
++    // or taskmod restore their settings right after the launcher exits.
++    let mut supervisor = format!("{run_command} \"$@\"\nstatus=$?\n");
++
++    if let Some(wineserver) = &wineserver {
++        push_shell_arg(&mut supervisor, &wineserver.to_string_lossy());
++        supervisor.push_str(" --wait\n");
++    }
++
++    supervisor.push_str("exit $status");
++
++    let mut guarded_run_command = String::from("bash -c ");
++    push_shell_arg(&mut guarded_run_command, &supervisor);
++    guarded_run_command.push_str(" --");
++
++    bash_command += &guarded_run_command;
+     bash_command += " ";
+ 
+     if let Some(virtual_desktop) = config.game.wine.virtual_desktop.get_command("star_rail") {
+@@ -147,9 +259,88 @@ pub fn run() -> anyhow::Result<()> {
+         launch_args += "-window-mode exclusive ";
+     }
+ 
++    // Append user-provided game arguments after the built-in launch arguments
++    let user_launch_args = join_shell_args(&config.game.launcher_args);
++
++    if !user_launch_args.is_empty() {
++        if !launch_args.is_empty() && !launch_args.ends_with(' ') {
++            launch_args += " ";
++        }
++
++        launch_args += &user_launch_args;
++        launch_args += " ";
++    }
++
++    // User-defined wrappers wrap the game command, in Heroic's order:
++    // gamescope (below) is outermost, then user wrappers, then gamemoderun
++    // and the wine command itself. A literal `%command%` token in wrapper
++    // arguments is replaced by the full game command instead of being
++    // appended again, so copy-pasted Steam-style options such as
++    // `taskmod -d %command%` also work, and arguments placed after
++    // `%command%` stay after the game arguments.
++    let wrap_with_wrappers = |base: &str| -> String {
++        let mut command = base.to_string();
++
++        for wrapper in config.game.wrappers.iter().rev() {
++            let exe = wrapper.exe.trim();
++
++            if exe.is_empty() {
++                continue;
++            }
++
++            let mut invocation = String::new();
++
++            push_shell_arg(&mut invocation, exe);
++
++            let mut command_placed = false;
++
++            for arg in split_shell_args(&wrapper.args) {
++                invocation.push(' ');
++
++                if arg == "%command%" {
++                    invocation.push_str(&command);
++                    command_placed = true;
++                }
++                else {
++                    push_shell_arg(&mut invocation, &arg);
++                }
++            }
++
++            if !command_placed {
++                invocation.push(' ');
++                invocation.push_str(&command);
++            }
++
++            command = invocation;
++        }
++
++        command
++    };
++
++    let legacy_has_launch_args = config.game.command
++        .as_deref()
++        .map(|command| command.contains("%launch_args%"))
++        .unwrap_or(false);
++
++    // Placeholders for legacy custom commands. Wrappers and gamescope wrap
++    // the full game command below; `%bash_command%` keeps wrapping the wine
++    // launch command only and `%windows_command%` stays unwrapped, matching
++    // their previous meaning.
++    let mut bash_placeholder = wrap_with_wrappers(&bash_command);
++    let mut windows_placeholder = windows_command.clone();
++
++    // If the legacy command explicitly places `%launch_args%`, leave the
++    // arguments out of `%command%` so they are not appended twice.
++    let game_base = format!(
++        "{bash_command}{windows_command}{}",
++        if legacy_has_launch_args { "" } else { &launch_args }
++    );
++    let mut game_command = wrap_with_wrappers(&game_base);
++
+     // gamescope <params> -- <command to run>
+     if let Some(gamescope) = config.game.enhancements.gamescope.get_command() {
+-        bash_command = format!("{gamescope} -- {bash_command}");
++        game_command = format!("{gamescope} -- {game_command}");
++        bash_placeholder = format!("{gamescope} -- {bash_placeholder}");
+     }
+ 
+     // bwrap <params> -- <command to run>
+@@ -174,65 +365,84 @@ pub fn run() -> anyhow::Result<()> {
+             temp: PathBuf::from("/tmp")
+         };
+ 
+-        bash_command = bash_command
+-            .replace(
+-                folders.wine.to_str().unwrap(),
+-                sandboxed_folders.wine.to_str().unwrap()
+-            )
+-            .replace(
+-                folders.prefix.to_str().unwrap(),
+-                sandboxed_folders.prefix.to_str().unwrap()
+-            )
+-            .replace(
+-                folders.game.to_str().unwrap(),
+-                sandboxed_folders.game.to_str().unwrap()
+-            )
+-            .replace(
+-                folders.patch.to_str().unwrap(),
+-                sandboxed_folders.patch.to_str().unwrap()
+-            )
+-            .replace(
+-                folders.temp.to_str().unwrap(),
+-                sandboxed_folders.temp.to_str().unwrap()
+-            );
+-
+-        windows_command = windows_command
+-            .replace(
+-                folders.wine.to_str().unwrap(),
+-                sandboxed_folders.wine.to_str().unwrap()
+-            )
+-            .replace(
+-                folders.prefix.to_str().unwrap(),
+-                sandboxed_folders.prefix.to_str().unwrap()
+-            )
+-            .replace(
+-                folders.game.to_str().unwrap(),
+-                sandboxed_folders.game.to_str().unwrap()
+-            )
+-            .replace(
+-                folders.patch.to_str().unwrap(),
+-                sandboxed_folders.patch.to_str().unwrap()
+-            )
+-            .replace(
+-                folders.temp.to_str().unwrap(),
+-                sandboxed_folders.temp.to_str().unwrap()
+-            );
++        let replace_paths = |command: &str| -> String {
++            command
++                .replace(
++                    folders.wine.to_str().unwrap(),
++                    sandboxed_folders.wine.to_str().unwrap()
++                )
++                .replace(
++                    folders.prefix.to_str().unwrap(),
++                    sandboxed_folders.prefix.to_str().unwrap()
++                )
++                .replace(
++                    folders.game.to_str().unwrap(),
++                    sandboxed_folders.game.to_str().unwrap()
++                )
++                .replace(
++                    folders.patch.to_str().unwrap(),
++                    sandboxed_folders.patch.to_str().unwrap()
++                )
++                .replace(
++                    folders.temp.to_str().unwrap(),
++                    sandboxed_folders.temp.to_str().unwrap()
++                )
++        };
++
++        game_command = replace_paths(&game_command);
++        bash_placeholder = replace_paths(&bash_placeholder);
++        windows_placeholder = replace_paths(&windows_placeholder);
+ 
+-        bash_command = format!("{bwrap} --chdir /tmp/sandbox/game -- {bash_command}");
++        game_command = format!("{bwrap} --chdir /tmp/sandbox/game -- {game_command}");
++        bash_placeholder = format!("{bwrap} --chdir /tmp/sandbox/game -- {bash_placeholder}");
+         folders = sandboxed_folders;
+     }
+ 
+     // Finalize launching command
+-    bash_command = match &config.game.command {
+-        // Use user-given launch command
+-        Some(command) => replace_keywords(command, &folders)
+-            .replace("%command%", &format!("{bash_command} {windows_command}"))
+-            .replace("%bash_command%", &bash_command)
+-            .replace("%windows_command%", &windows_command)
+-            .replace("%launch_args%", &launch_args),
+-
+-        // Combine bash and windows parts of the command
+-        None => format!("{bash_command} {windows_command} {launch_args}")
++    let bash_command = match &config.game.command {
++        // Use user-given launch command. Like Heroic's game command, it is
++        // treated as a prefix (e.g. just `gamemoderun`): the generated game
++        // command is appended automatically unless the user places
++        // %command% (or %bash_command% / %windows_command%) themselves.
++        Some(command) => {
++            let has_command = command.contains("%command%")
++                || command.contains("%bash_command%")
++                || command.contains("%windows_command%");
++
++            let command = replace_keywords(command, &folders);
++
++            if has_command {
++                replace_placeholders(&command, &[
++                    ("%command%", &game_command),
++                    ("%bash_command%", &bash_placeholder),
++                    ("%windows_command%", &windows_placeholder),
++                    ("%launch_args%", &launch_args)
++                ])
++            } else {
++                let prefix = if legacy_has_launch_args {
++                    command.replace("%launch_args%", "")
++                } else {
++                    command
++                };
++                let prefix = prefix.trim();
++
++                let full_command = if legacy_has_launch_args {
++                    format!("{game_command} {launch_args}")
++                } else {
++                    game_command.clone()
++                };
++
++                if prefix.is_empty() {
++                    full_command
++                } else {
++                    format!("{prefix} {full_command}")
++                }
++            }
++        }
++
++        // The combined game command, including wrappers, gamescope/sandbox,
++        // wine command, game executable and launch arguments.
++        None => game_command
+     };
+ 
+     let mut command = Command::new("bash");
